@@ -66,6 +66,85 @@ def soft_limit(data, threshold=0.92, ceiling=0.99):
         out[over] = sign * (threshold + (ceiling - threshold) * (1.0 - np.exp(-exc / max(1e-6, ceiling - threshold))))
     return np.clip(out, -1.0, 1.0)
 
+def _moving_average(x, win):
+    if win <= 1 or len(x) <= win:
+        return x.astype(np.float64).copy()
+    c = np.cumsum(np.insert(x.astype(np.float64), 0, 0.0))
+    ma = (c[win:] - c[:-win]) / win
+    pad_l = win // 2
+    pad_r = len(x) - len(ma) - pad_l
+    return np.concatenate([np.full(pad_l, ma[0]), ma, np.full(pad_r, ma[-1])])
+
+def trim_parasitic_tail(data, sr):
+    if data.ndim == 1:
+        data = data[:, None]
+    rms = np.sqrt(np.mean(data**2, axis=1))
+    win = int(0.5 * sr)
+    n = len(data)
+    if n < win * 4:
+        return data
+    r = _moving_average(rms, win)
+    peak = float(r.max())
+    if peak <= 1e-6:
+        return data
+    tail_zone = int(0.7 * n)
+    if float(np.mean(r[n - int(0.5 * sr):])) < 0.25 * peak:
+        return data
+    j = n - 1
+    while j > tail_zone and r[j] > 0.3 * peak:
+        j -= 1
+    loud_start = j + 1
+    loud_len = (n - loud_start) / sr
+    look = int(4.0 * sr)
+    pre = r[max(tail_zone, loud_start - look):loud_start]
+    gap_ok = len(pre) > 0 and float(np.mean(pre)) < 0.3 * peak
+    if gap_ok and 3.0 <= loud_len <= 30.0:
+        fade_len = min(int(2.5 * sr), n - loud_start)
+        out = data[:loud_start + fade_len].copy()
+        out[loud_start:loud_start + fade_len] *= np.linspace(1.0, 0.0, fade_len)[:, None]
+        print(f"[Postprocess] trimmed parasitic tail: {loud_len:.1f}s after quiet gap")
+        return out
+    return data
+
+def de_ess(data, sr, lo=5000.0, hi=9000.0, strength=0.5, max_db=-8.0):
+    n_fft = 2048
+    hop = n_fft // 2
+    if len(data) < n_fft * 2:
+        return data
+    win = np.hanning(n_fft)
+    freqs = np.fft.rfftfreq(n_fft, 1.0 / sr)
+    band = (freqs >= lo) & (freqs <= hi)
+    pad = n_fft // 2
+    g_floor = 10.0 ** (max_db / 20.0)
+    eps = 1e-10
+    out = np.zeros_like(data)
+    for ch in range(data.shape[1]):
+        x = np.pad(data[:, ch], (pad, pad))
+        n_frames = 1 + (len(x) - n_fft) // hop
+        idx = np.arange(n_fft)[None, :] + hop * np.arange(n_frames)[:, None]
+        frames = x[idx] * win
+        S = np.fft.rfft(frames, axis=1)
+        mag = np.abs(S)
+        e_band = (mag[:, band] ** 2).sum(axis=1)
+        e_tot = (mag ** 2).sum(axis=1) + eps
+        ratio = e_band / e_tot
+        base = float(np.median(ratio)) + eps
+        hi_t = max(0.12, base * 4.0)
+        excess = np.clip((ratio - hi_t) / (hi_t * 2.0 + eps), 0.0, 1.0)
+        g = 1.0 - strength * excess * (1.0 - g_floor)
+        g = np.convolve(g, np.ones(9) / 9.0, mode="same")
+        S[:, band] *= g[:, None]
+        frames_r = np.fft.irfft(S, n_fft, axis=1)
+        y = np.zeros(len(x))
+        wsum = np.zeros(len(x))
+        w2 = win ** 2
+        for i in range(n_frames):
+            s = i * hop
+            y[s:s + n_fft] += frames_r[i] * win
+            wsum[s:s + n_fft] += w2
+        out[:, ch] = (y / np.maximum(wsum, eps))[pad:pad + len(data[:, ch])]
+    return out
+
 def smooth_seams(data, sr):
     rms = np.sqrt(np.mean(data**2, axis=1))
     hop = int(0.25 * sr)
@@ -76,9 +155,9 @@ def smooth_seams(data, sr):
     for i in range(half, n - half, hop):
         prev_e = np.mean(rms[i - half:i])
         curr_e = np.mean(rms[i:i + half])
-        if max(prev_e, curr_e) < 0.04 or prev_e <= 0:
+        if max(prev_e, curr_e) < 0.03 or prev_e <= 0:
             continue
-        if curr_e < prev_e * 0.45 or curr_e > prev_e * 2.2:
+        if curr_e < prev_e * 0.55 or curr_e > prev_e * 1.9:
             if seams and i - seams[-1] < 2 * w:
                 continue
             seams.append(i)
@@ -102,6 +181,7 @@ def postprocess_audio(audio_bytes: bytes, ext: str):
                 struct.pack_into("<I", b, pos + 4, len(b) - pos - 8)
             audio_bytes = bytes(b)
         data, sr = sf.read(io.BytesIO(audio_bytes), always_2d=True)
+        data = trim_parasitic_tail(data, sr)
         n_seams = smooth_seams(data, sr)
         rms = np.sqrt(np.mean(data**2, axis=1))
         step = int(0.5 * sr)
@@ -115,7 +195,7 @@ def postprocess_audio(audio_bytes: bytes, ext: str):
                 pp = np.concatenate([pre, pre[::-1]], axis=0)
                 tail = np.tile(pp, (int(tail_len / len(pp)) + 1, 1))[:tail_len]
                 k = np.ones(10) / 10.0
-                for ch in (0, 1):
+                for ch in range(data.shape[1]):
                     tail[:, ch] = np.convolve(tail[:, ch], k, mode="same")
                 env = np.exp(-np.linspace(0, 4.8, tail_len))[:, None]
                 data[i:i + tail_len] = data[i:i + tail_len] + tail * env * 0.48
@@ -124,7 +204,7 @@ def postprocess_audio(audio_bytes: bytes, ext: str):
         if fade_len > 0:
             data[-fade_len:] *= np.linspace(1.0, 0.0, fade_len)[:, None]
 
-        data = soft_limit(data)
+        data = soft_limit(de_ess(data, sr))
         if n_seams:
             print(f"[Postprocess] smoothed seams: {n_seams}")
 
