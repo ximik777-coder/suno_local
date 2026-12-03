@@ -47,7 +47,7 @@ option{background:#18181b}
       <div><button id="bCust" class="chip" onclick="setMode('custom')">Custom</button> <button id="bSimp" class="chip" onclick="setMode('simple')">Simple</button></div>
       <span style="color:#f97316">YuE2-3B CUDA</span>
     </div>
-    <div class="box"><div class="row"><span>Instrumental</span><input type="checkbox" id="chkInst"></div><div class="row" style="margin-top:4px;color:#22c55e"><span>Smart Producer (Авто-сек + Анти-стык)</span><input type="checkbox" id="chkSmart" checked></div></div>
+    <div class="box"><div class="row"><span>Instrumental</span><input type="checkbox" id="chkInst"></div><div class="row" style="margin-top:4px;color:#22c55e"><span>Smart Producer (Авто-сек + Анти-стык)</span><input type="checkbox" id="chkSmart" checked></div><div class="row" style="margin-top:4px;color:#f97316"><span>🏆 Супер-режим (минус → вокал → склейка)</span><input type="checkbox" id="chkSuper"></div></div>
     <div id="lyrBox" class="box">
       <div class="row"><span>Lyrics</span><span style="display:flex;gap:5px;align-items:center"><span id="durEst" style="color:#f97316;font-size:11px"></span><button class="chip" onclick="sampleLyr()">Шаблон</button><button class="chip" onclick="clrLyr()" title="Очистить текст">🗑</button></span></div>
       <div class="chips">
@@ -96,6 +96,7 @@ option{background:#18181b}
     <h3 id="iTit">Выберите трек</h3>
     <div id="iSt" style="font-size:12px;color:#a1a1aa">Нажмите на трек в списке</div>
     <div id="iLyr" class="lyr">Текст песни...</div>
+    <div id="iQc" class="lyr" style="display:none"></div>
   </div>
 </div>
 <div class="bar">
@@ -159,6 +160,7 @@ async function createSong(ov=null){
       style: document.getElementById("txtSt").value,
       lyrics: document.getElementById("txtLyr").value,
       instrumental: document.getElementById("chkInst").checked, auto_duration: document.getElementById("chkSmart").checked,
+      super_mode: document.getElementById("chkSuper").checked,
       duration: 270,
       batch_size: document.getElementById("selBat").value,
       output_format: document.getElementById("selFmt").value,
@@ -195,6 +197,8 @@ function pickTr(id){
   document.getElementById("iTit").innerText=t.title;
   document.getElementById("iSt").innerText=t.style;
   document.getElementById("iLyr").innerText=t.lyrics||"[Instrumental]";
+  const qcEl=document.getElementById("iQc");
+  if(t.qc&&t.qc.length){ qcEl.style.display="block"; qcEl.innerHTML="<b style='color:#f97316'>🏆 QC кусков</b><br>"+t.qc.map(q=>`Кусок ${q.chunk} (${q.tag}): швов ${q.seams}, привязка ${q.ref?"✓":"✗"}`).join("<br>"); } else { qcEl.style.display="none"; }
   document.getElementById("pCov").style.background=t.cover;
   document.getElementById("pTit").innerText=t.title;
   document.getElementById("dlBtn").href=t.url;
@@ -222,7 +226,7 @@ async function refresh(){
     else { d.classList.remove("on"); tx.innerText="Запустите yue-server.exe (8087)"; tx.style.color="#ef4444"; }
     const data = await(await fetch("/api/tracks")).json();
     allTracks = data.tracks || new Array();
-    document.getElementById("jList").innerHTML = (data.active_jobs || new Array()).map(j=>`<div class="job"><div><b>Генерация: ${j.title}</b><div style="font-size:12px;color:#a1a1aa">${j.style}</div></div><button class="chip" onclick="cancelJob('${j.id}')">Отмена</button></div>`).join("");
+    document.getElementById("jList").innerHTML = (data.active_jobs || new Array()).map(j=>`<div class="job"><div><b>Генерация: ${j.title}</b><div style="font-size:12px;color:#a1a1aa">${j.style}</div><div style="font-size:11px;color:#f97316">${j.stage||""}</div></div><button class="chip" onclick="cancelJob('${j.id}')">Отмена</button></div>`).join("");
     draw();
   } catch(e){}
 }

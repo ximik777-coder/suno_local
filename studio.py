@@ -328,6 +328,200 @@ async def tokenize_audio(file: UploadFile = File(...)):
                     return {"codes": payload.get("codes", "")}
     return {"codes": ""}
 
+def _split_sections(lyrics: str, max_secs: int = 5):
+    sections, cur_tag, cur = list(), None, list()
+    for ln in lyrics.strip().splitlines():
+        m = re.match(r"^\s*\[(.+?)\]\s*$", ln)
+        if m:
+            if cur and "\n".join(cur).strip():
+                sections.append((cur_tag or "Verse", "\n".join(cur).strip()))
+            cur_tag, cur = m.group(1), list()
+        else:
+            cur.append(ln)
+    if cur and "\n".join(cur).strip():
+        sections.append((cur_tag or "Verse", "\n".join(cur).strip()))
+    if len(sections) < 2:
+        paras = [p.strip() for p in re.split(r"\n\s*\n", lyrics.strip()) if p.strip()]
+        if len(paras) > 1:
+            sections = [("Verse", p) for p in paras]
+    if len(sections) == 1:
+        text = sections[0][1]
+        sents = re.split(r"(?<=[.!?…])\s+", text)
+        if len(sents) < 2:
+            words = text.split()
+            sents = [" ".join(words[i:i + 12]) for i in range(0, len(words), 12)]
+        groups, cur2, cnt = list(), list(), 0
+        for s in sents:
+            cur2.append(s)
+            cnt += len(s.split())
+            if cnt >= 40:
+                groups.append(" ".join(cur2))
+                cur2, cnt = list(), 0
+        if cur2:
+            if groups and cnt < 12:
+                groups[-1] += " " + " ".join(cur2)
+            else:
+                groups.append(" ".join(cur2))
+        if len(groups) > 1:
+            sections = [("Verse", g) for g in groups]
+    return sections[:max_secs]
+
+def glue_chunks(buffers, sr, xf: float = 0.4):
+    nch = max(b.shape[1] for b in buffers)
+    ov = max(1, min(int(xf * sr), min(len(b) for b in buffers)))
+    total = sum(len(b) for b in buffers) - ov * (len(buffers) - 1)
+    out = np.zeros((total, nch), dtype=np.float64)
+    pos = 0
+    for k, b in enumerate(buffers):
+        if b.shape[1] < nch:
+            b = np.concatenate([b, np.repeat(b[:, -1:], nch - b.shape[1], axis=1)], axis=1)
+        L = len(b)
+        w = np.ones((L, 1))
+        if k > 0:
+            w[:ov] *= np.sin(np.linspace(0.0, np.pi / 2, ov))[:, None]
+        if k < len(buffers) - 1:
+            w[L - ov:] *= np.cos(np.linspace(0.0, np.pi / 2, ov))[:, None]
+        out[pos:pos + L] += b * w
+        pos += L - (ov if k < len(buffers) - 1 else 0)
+    return out
+
+def _fit_sample_rate(data, sr, target_sr):
+    if sr == target_sr:
+        return data, sr
+    n = int(len(data) * target_sr / sr)
+    idx = np.linspace(0.0, len(data) - 1, n)
+    cols = [np.interp(idx, np.arange(len(data)), data[:, c]) for c in range(data.shape[1])]
+    return np.stack(cols, axis=1), target_sr
+
+async def _yue_synth(session, payload):
+    async with session.post(f"{YUE_BASE}/synth", json=payload) as resp:
+        if resp.status != 200:
+            raise RuntimeError(f"synth failed: {resp.status}")
+        yue_id = (await resp.json())["id"]
+    while True:
+        await asyncio.sleep(0.5)
+        async with session.get(f"{YUE_BASE}/job?id={yue_id}") as st_resp:
+            st = await st_resp.json()
+            if st.get("status") == "done":
+                break
+            if st.get("status") in ("failed", "cancelled"):
+                raise RuntimeError("engine job failed")
+    async with session.get(f"{YUE_BASE}/job?id={yue_id}&result=1") as res_resp:
+        raw = await res_resp.read()
+        items = parse_multipart(raw, res_resp.headers.get("Content-Type", ""))
+    items = [i for i in items if i["ext"] == "wav"] or items[:1]
+    if not items:
+        raise RuntimeError("engine returned no audio")
+    return items[0]["audio"]
+
+async def _yue_tokenize(session, audio_bytes) -> str:
+    try:
+        form = aiohttp.FormData()
+        form.add_field("audio", audio_bytes, filename="ref.wav", content_type="audio/wav")
+        async with session.post(f"{YUE_BASE}/tokenize", data=form) as resp:
+            if resp.status != 200:
+                return ""
+            jid = (await resp.json())["id"]
+        while True:
+            await asyncio.sleep(0.5)
+            async with session.get(f"{YUE_BASE}/job?id={jid}") as st_resp:
+                st = await st_resp.json()
+                if st.get("status") == "done":
+                    break
+                if st.get("status") in ("failed", "cancelled"):
+                    return ""
+        async with session.get(f"{YUE_BASE}/job?id={jid}&result=1") as res_resp:
+            raw = await res_resp.read()
+            ctype = res_resp.headers.get("Content-Type", "")
+        msg = email.message_from_bytes(b"Content-Type: " + ctype.encode("utf-8") + b"\r\n\r\n" + raw)
+        for part in msg.walk():
+            if part.get_content_type() == "application/json":
+                return json.loads(part.get_payload(decode=True).decode("utf-8")).get("codes", "")
+    except Exception as e:
+        print(f"[Super] tokenize unavailable: {e}")
+    return ""
+
+async def _run_super_job(local_id, title, style, lyrics, body):
+    steps = int(body.get("steps", 48))
+    sections = _split_sections(lyrics)
+    ACTIVE_JOBS[local_id] = {"id": local_id, "yue_id": "", "title": f"{title} 🏆", "style": style, "stage": f"План: {len(sections)} кусков"}
+    try:
+        async with aiohttp.ClientSession() as session:
+            chunks, sr_ref, qc = list(), None, list()
+            for i, (tag, text) in enumerate(sections):
+                if local_id not in ACTIVE_JOBS:
+                    return
+                sec_lyr = f"[{tag}]\n{text}"
+                sec_dur = min(smart_estimate_duration(sec_lyr, style, 60.0), 90.0)
+                ACTIVE_JOBS[local_id]["stage"] = f"Кусок {i + 1}/{len(sections)} ({tag}): минус"
+                inst = await _yue_synth(session, {"style": style, "lyrics": "[Instrumental]", "cot": "full", "duration": sec_dur, "steps": steps, "lm_batch_size": 1, "synth_batch_size": 1, "output_format": "wav32"})
+                if local_id not in ACTIVE_JOBS:
+                    return
+                ACTIVE_JOBS[local_id]["stage"] = f"Кусок {i + 1}/{len(sections)} ({tag}): токенизация"
+                codes = await _yue_tokenize(session, inst)
+                ACTIVE_JOBS[local_id]["stage"] = f"Кусок {i + 1}/{len(sections)} ({tag}): вокал"
+                vp = {"style": style, "lyrics": sec_lyr + "\n[Fade Out]\n[End]", "cot": "full", "duration": sec_dur, "steps": steps, "lm_batch_size": 1, "synth_batch_size": 1, "output_format": "wav32"}
+                if codes:
+                    vp.update({"source_tokens": codes, "source_start": 0.0, "source_end": -1.0})
+                voc = await _yue_synth(session, vp)
+                data, sr = sf.read(io.BytesIO(voc), always_2d=True)
+                if sr_ref is None:
+                    sr_ref = sr
+                else:
+                    data, sr = _fit_sample_rate(data, sr, sr_ref)
+                data = trim_parasitic_tail(data, sr)
+                n_seams = smooth_seams(data, sr)
+                qc.append({"chunk": i + 1, "tag": tag, "seams": n_seams, "ref": bool(codes)})
+                chunks.append(data.astype(np.float32))
+            if not chunks:
+                raise RuntimeError("нет кусков")
+            glued = glue_chunks(chunks, sr_ref)
+            glued = soft_limit(de_ess(glued, sr_ref))
+            buf = io.BytesIO()
+            sf.write(buf, glued, sr_ref, format="WAV", subtype="FLOAT")
+            tid = uuid.uuid4().hex[:10]
+            fname = f"{tid}.wav"
+            with open(os.path.join(OUTPUT_DIR, fname), "wb") as f:
+                f.write(buf.getvalue())
+            chunk_files = list()
+            for d, q in zip(chunks, qc):
+                cfname = f"{tid}-chunk{q['chunk']}.wav"
+                with open(os.path.join(OUTPUT_DIR, cfname), "wb") as f:
+                    sf.write(f, d, sr_ref, format="WAV", subtype="FLOAT")
+                chunk_files.append({"tag": q["tag"], "url": f"/output/{cfname}"})
+            duration = int(round(sf.info(os.path.join(OUTPUT_DIR, fname)).duration))
+            tracks = load_tracks()
+            tracks.insert(0, {
+                "id": tid,
+                "title": f"{title} 🏆",
+                "style": style,
+                "lyrics": lyrics,
+                "filename": fname,
+                "url": f"/output/{fname}",
+                "format": "WAV",
+                "duration": duration,
+                "created_at": time.strftime("%H:%M"),
+                "liked": False,
+                "cover": random.choice([
+                    "linear-gradient(135deg, #f59e0b, #ef4444)",
+                    "linear-gradient(135deg, #8b5cf6, #ec4899)",
+                    "linear-gradient(135deg, #10b981, #f97316)",
+                ]),
+                "semantic_tokens": "",
+                "abc": "",
+                "qc": qc,
+                "chunks": chunk_files,
+            })
+            save_tracks(tracks)
+            print(f"[Super] done: {len(sections)} chunks, qc={qc}")
+    except Exception as e:
+        print(f"[Super] {e}")
+        if local_id in ACTIVE_JOBS:
+            ACTIVE_JOBS[local_id]["stage"] = f"Ошибка: {e}"
+            await asyncio.sleep(10)
+    finally:
+        ACTIVE_JOBS.pop(local_id, None)
+
 async def _run_job(local_id, title, payload):
     ACTIVE_JOBS[local_id] = {"id": local_id, "yue_id": "", "title": title, "style": payload.get("style", "")}
     try:
@@ -417,6 +611,11 @@ async def generate_song(request: Request):
     req_dur = float(body.get("duration", 240))
     if body.get("auto_duration", True) and not body.get("instrumental"):
         req_dur = smart_estimate_duration(lyrics, style, req_dur)
+
+    if body.get("super_mode"):
+        local_id = uuid.uuid4().hex[:8]
+        asyncio.create_task(_run_super_job(local_id, title, style, lyrics, body))
+        return {"job_id": local_id}
 
     payload = {
         "style": style,
