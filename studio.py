@@ -342,6 +342,7 @@ async def _run_job(local_id, title, payload):
                 ctype = res_resp.headers.get("Content-Type", "")
 
         items = parse_multipart(raw_bytes, ctype)
+        items = [i for i in items if i["ext"] == "wav"] or items[:1]
         tracks = load_tracks()
         grads = [
             "linear-gradient(135deg, #f97316, #db2777)",
@@ -413,7 +414,6 @@ async def generate_song(request: Request):
         "lm_batch_size": int(body.get("batch_size", 1)),
         "synth_batch_size": 1,
         "output_format": body.get("output_format", "wav32"),
-        "mp3_bitrate": 320,
     }
     if body.get("semantic_tokens"):
         payload["semantic_tokens"] = body["semantic_tokens"]
