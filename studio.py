@@ -216,8 +216,15 @@ def postprocess_audio(audio_bytes: bytes, ext: str):
             ext = "flac"
         return buf.getvalue(), ext
     except Exception as e:
-        print(f"[Postprocess warn] {e}")
+        print(f"[Postprocess warn] {e} | ext={ext}, {len(audio_bytes)} bytes, head={audio_bytes[:12]!r}")
         return audio_bytes, ext
+
+def _sniff_audio(p: bytes) -> bool:
+    if p[:4] in (b"RIFF", b"RF64", b"fLaC", b"OggS", b"FORM"):
+        return True
+    if p[:3] == b"ID3":
+        return True
+    return len(p) > 2 and p[0] == 0xFF and (p[1] & 0xE0) == 0xE0
 
 def parse_multipart(raw_bytes, content_type):
     msg_bytes = b"Content-Type: " + content_type.encode("utf-8") + b"\r\n\r\n" + raw_bytes
@@ -235,6 +242,9 @@ def parse_multipart(raw_bytes, content_type):
             except Exception:
                 meta = {}
         elif payload and (ctype.startswith("audio/") or ctype == "application/octet-stream" or payload[:4] == b"RIFF"):
+            if not _sniff_audio(payload):
+                print(f"[Parse warn] skipped non-audio part: ctype={ctype}, {len(payload)} bytes, head={payload[:12]!r}")
+                continue
             ext = "wav" if ("wav" in ctype or payload[:4] == b"RIFF") else "mp3"
             results.append({"meta": meta, "audio": payload, "ext": ext})
             meta = {}
