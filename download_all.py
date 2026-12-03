@@ -9,11 +9,7 @@ hf = "huggingface.co"
 downloads = [
     (f"https://{hf}/Audante/yue2-cpp-windows/resolve/main/yue2-cpp-windows.zip", "engine_win/yue2-cpp-windows.zip"),
     (f"https://{hf}/Audante/YuE2-3B-GGUF/resolve/main/YuE2-3B-Q8_0.gguf", "models/YuE2-3B-Q8_0.gguf"),
-    (f"https://{hf}/Audante/YuE2-3B-GGUF/resolve/main/YuE2-3B-Q6_K.gguf", "models/YuE2-3B-Q6_K.gguf"),
     (f"https://{hf}/Audante/YuE2-Vae-GGUF/resolve/main/YuE2-Vae-F32.gguf", "models/YuE2-Vae-F32.gguf"),
-    (f"https://{hf}/Audante/YuE2-Heads-GGUF/resolve/main/MERT-v2-FullSong-Q8_0.gguf", "models/MERT-v2-FullSong-Q8_0.gguf"),
-    (f"https://{hf}/Audante/YuE2-Heads-GGUF/resolve/main/Sheetsage2-Q8_0.gguf", "models/Sheetsage2-Q8_0.gguf"),
-    (f"https://{hf}/Audante/YuE2-Heads-GGUF/resolve/main/yue2-mothersuperior-realaudio-tokenizer-v4-Q8_0.gguf", "models/yue2-mothersuperior-realaudio-tokenizer-v4-Q8_0.gguf"),
 ]
 
 for url, dest in downloads:
