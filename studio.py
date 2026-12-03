@@ -1,0 +1,366 @@
+import asyncio
+import email
+import json
+import os
+import random
+import time
+import uuid
+import webbrowser
+import threading
+import aiohttp
+import uvicorn
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile
+from fastapi.responses import HTMLResponse
+from fastapi.staticfiles import StaticFiles
+from fastapi.templating import Jinja2Templates
+
+YUE_BASE = "http://127.0.0.1:8087"
+OUTPUT_DIR = os.path.abspath("output")
+DB_FILE = os.path.join(OUTPUT_DIR, "tracks.json")
+os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+app = FastAPI(title="Suno Local Studio")
+app.mount("/output", StaticFiles(directory=OUTPUT_DIR), name="output")
+templates = Jinja2Templates(directory="templates")
+ACTIVE_JOBS = {}
+
+def load_tracks():
+    if not os.path.exists(DB_FILE):
+        return list()
+    try:
+        with open(DB_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return list()
+
+def save_tracks(tracks):
+    with open(DB_FILE, "w", encoding="utf-8") as f:
+        json.dump(tracks, f, ensure_ascii=False, indent=2)
+
+import io
+import numpy as np
+import soundfile as sf
+
+
+import re
+
+def smart_estimate_duration(lyrics: str, style: str, user_dur: float) -> float:
+    if not lyrics or lyrics.strip() == "[Instrumental]":
+        return user_dur
+    vowels = len(re.findall(r"[аеёиоуыэюяaeiouy]", lyrics.lower()))
+    sections = len(re.findall(r"\[.*?\]", lyrics))
+    bpm_match = re.search(r"(\d{2,3})\s*bpm", style.lower())
+    bpm = int(bpm_match.group(1)) if bpm_match else 92
+    tempo_factor = 92.0 / max(65, min(160, bpm))
+    est = (vowels * 0.42 + sections * 13.5) * tempo_factor + 28.0
+    est = max(60.0, min(300.0, round(est / 5.0) * 5.0))
+    return float(est)
+
+def soft_limit(data, threshold=0.92, ceiling=0.99):
+    out = data.copy()
+    absd = np.abs(out)
+    over = absd > threshold
+    if np.any(over):
+        sign = np.sign(out[over])
+        exc = absd[over] - threshold
+        out[over] = sign * (threshold + (ceiling - threshold) * (1.0 - np.exp(-exc / max(1e-6, ceiling - threshold))))
+    return np.clip(out, -1.0, 1.0)
+
+def smooth_seams(data, sr):
+    rms = np.sqrt(np.mean(data**2, axis=1))
+    hop = int(0.25 * sr)
+    half = int(0.25 * sr)
+    w = int(0.15 * sr)
+    n = len(data)
+    seams = list()
+    for i in range(half, n - half, hop):
+        prev_e = np.mean(rms[i - half:i])
+        curr_e = np.mean(rms[i:i + half])
+        if max(prev_e, curr_e) < 0.04 or prev_e <= 0:
+            continue
+        if curr_e < prev_e * 0.45 or curr_e > prev_e * 2.2:
+            if seams and i - seams[-1] < 2 * w:
+                continue
+            seams.append(i)
+    for i in seams:
+        if i - w < 0 or i + w > n:
+            continue
+        seg_prev = data[i - w:i]
+        seg_next = data[i:i + w]
+        t = np.linspace(0.0, 1.0, w)[:, None]
+        data[i:i + w] = seg_next * np.sin(t * np.pi / 2) + seg_prev * np.cos(t * np.pi / 2)
+    return len(seams)
+
+def postprocess_audio(audio_bytes: bytes, ext: str):
+    try:
+        if audio_bytes[:4] == b"RIFF" and len(audio_bytes) > 44:
+            import struct
+            b = bytearray(audio_bytes)
+            struct.pack_into("<I", b, 4, len(b) - 8)
+            pos = b.find(b"data")
+            if pos != -1 and pos + 8 <= len(b):
+                struct.pack_into("<I", b, pos + 4, len(b) - pos - 8)
+            audio_bytes = bytes(b)
+        data, sr = sf.read(io.BytesIO(audio_bytes), always_2d=True)
+        n_seams = smooth_seams(data, sr)
+        rms = np.sqrt(np.mean(data**2, axis=1))
+        step = int(0.5 * sr)
+        scan_interval = int(5.0 * sr)
+        for i in range(scan_interval, len(data) - int(2.2 * sr), scan_interval):
+            prev_e = np.mean(rms[i - step:i])
+            curr_e = np.mean(rms[i + int(0.15 * sr):i + step + int(0.15 * sr)])
+            if prev_e > 0.06 and curr_e < prev_e * 0.35:
+                tail_len = int(2.0 * sr)
+                pre = data[i - int(0.45 * sr):i]
+                pp = np.concatenate([pre, pre[::-1]], axis=0)
+                tail = np.tile(pp, (int(tail_len / len(pp)) + 1, 1))[:tail_len]
+                k = np.ones(10) / 10.0
+                for ch in (0, 1):
+                    tail[:, ch] = np.convolve(tail[:, ch], k, mode="same")
+                env = np.exp(-np.linspace(0, 4.8, tail_len))[:, None]
+                data[i:i + tail_len] = data[i:i + tail_len] + tail * env * 0.48
+
+        fade_len = min(int(3.5 * sr), len(data) // 4)
+        if fade_len > 0:
+            data[-fade_len:] *= np.linspace(1.0, 0.0, fade_len)[:, None]
+
+        data = soft_limit(data)
+        if n_seams:
+            print(f"[Postprocess] smoothed seams: {n_seams}")
+
+        buf = io.BytesIO()
+        if ext == "wav":
+            sf.write(buf, data, sr, format="WAV", subtype="FLOAT")
+        else:
+            sf.write(buf, data, sr, format="FLAC", subtype="PCM_24")
+            ext = "flac"
+        return buf.getvalue(), ext
+    except Exception as e:
+        print(f"[Postprocess warn] {e}")
+        return audio_bytes, ext
+
+def parse_multipart(raw_bytes, content_type):
+    msg_bytes = b"Content-Type: " + content_type.encode("utf-8") + b"\r\n\r\n" + raw_bytes
+    msg = email.message_from_bytes(msg_bytes)
+    results = list()
+    meta = {}
+    for part in msg.walk():
+        if part.is_multipart():
+            continue
+        ctype = part.get_content_type()
+        payload = part.get_payload(decode=True)
+        if ctype == "application/json" and payload:
+            try:
+                meta = json.loads(payload.decode("utf-8"))
+            except Exception:
+                meta = {}
+        elif payload and (ctype.startswith("audio/") or ctype == "application/octet-stream" or payload[:4] == b"RIFF"):
+            ext = "wav" if ("wav" in ctype or payload[:4] == b"RIFF") else "mp3"
+            results.append({"meta": meta, "audio": payload, "ext": ext})
+            meta = {}
+    return results
+
+@app.get("/", response_class=HTMLResponse)
+async def home(request: Request):
+    return templates.TemplateResponse(request=request, name="create.html", context={})
+
+@app.get("/api/health")
+async def check_health():
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(f"{YUE_BASE}/health", timeout=2) as resp:
+                if resp.status == 200:
+                    return {"status": "online", "gpu": "NVIDIA RTX 3050 CUDA"}
+    except Exception:
+        pass
+    return {"status": "offline", "gpu": "Сервер движка не отвечает"}
+
+@app.get("/api/tracks")
+async def api_tracks():
+    return {"tracks": load_tracks(), "active_jobs": list(ACTIVE_JOBS.values())}
+
+@app.post("/api/tracks/{track_id}/like")
+async def toggle_like(track_id: str):
+    tracks = load_tracks()
+    for t in tracks:
+        if t["id"] == track_id:
+            t["liked"] = not t.get("liked", False)
+            break
+    save_tracks(tracks)
+    return {"ok": True}
+
+@app.delete("/api/tracks/{track_id}")
+async def delete_track(track_id: str):
+    tracks = load_tracks()
+    kept = list()
+    for t in tracks:
+        if t["id"] == track_id:
+            fpath = os.path.join(OUTPUT_DIR, t.get("filename", ""))
+            if os.path.exists(fpath):
+                try:
+                    os.remove(fpath)
+                except Exception:
+                    pass
+        else:
+            kept.append(t)
+    save_tracks(kept)
+    return {"ok": True}
+
+@app.post("/api/tokenize")
+async def tokenize_audio(file: UploadFile = File(...)):
+    data = await file.read()
+    form = aiohttp.FormData()
+    form.add_field("audio", data, filename=file.filename or "audio.mp3", content_type=file.content_type or "audio/mpeg")
+    async with aiohttp.ClientSession() as session:
+        async with session.post(f"{YUE_BASE}/tokenize", data=form) as resp:
+            if resp.status != 200:
+                raise HTTPException(status_code=400, detail=await resp.text())
+            job = await resp.json()
+            job_id = job["id"]
+        while True:
+            await asyncio.sleep(0.5)
+            async with session.get(f"{YUE_BASE}/job?id={job_id}") as st_resp:
+                st = await st_resp.json()
+                if st.get("status") == "done":
+                    break
+                if st.get("status") in ("failed", "cancelled"):
+                    raise HTTPException(status_code=500, detail="Ошибка токенизации")
+        async with session.get(f"{YUE_BASE}/job?id={job_id}&result=1") as res_resp:
+            raw = await res_resp.read()
+            ctype = res_resp.headers.get("Content-Type", "")
+            msg = email.message_from_bytes(b"Content-Type: " + ctype.encode("utf-8") + b"\r\n\r\n" + raw)
+            for part in msg.walk():
+                if part.get_content_type() == "application/json":
+                    payload = json.loads(part.get_payload(decode=True).decode("utf-8"))
+                    return {"codes": payload.get("codes", "")}
+    return {"codes": ""}
+
+async def _run_job(local_id, title, payload):
+    ACTIVE_JOBS[local_id] = {"id": local_id, "yue_id": "", "title": title, "style": payload.get("style", "")}
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.post(f"{YUE_BASE}/synth", json=payload) as resp:
+                if resp.status != 200:
+                    ACTIVE_JOBS.pop(local_id, None)
+                    return
+                res = await resp.json()
+                yue_id = res["id"]
+                ACTIVE_JOBS[local_id]["yue_id"] = yue_id
+            while True:
+                await asyncio.sleep(0.5)
+                if local_id not in ACTIVE_JOBS:
+                    return
+                async with session.get(f"{YUE_BASE}/job?id={yue_id}") as st_resp:
+                    st = await st_resp.json()
+                    if st.get("status") == "done":
+                        break
+                    if st.get("status") in ("failed", "cancelled"):
+                        ACTIVE_JOBS.pop(local_id, None)
+                        return
+            async with session.get(f"{YUE_BASE}/job?id={yue_id}&result=1") as res_resp:
+                raw_bytes = await res_resp.read()
+                ctype = res_resp.headers.get("Content-Type", "")
+
+        items = parse_multipart(raw_bytes, ctype)
+        tracks = load_tracks()
+        grads = [
+            "linear-gradient(135deg, #f97316, #db2777)",
+            "linear-gradient(135deg, #8b5cf6, #06b6d4)",
+            "linear-gradient(135deg, #10b981, #3b82f6)",
+            "linear-gradient(135deg, #ec4899, #8b5cf6)",
+        ]
+        for idx, item in enumerate(items):
+            tid = uuid.uuid4().hex[:10]
+            ext = item["ext"]
+            fname = f"{tid}.{ext}"
+            clean_audio, clean_ext = postprocess_audio(item["audio"], ext)
+            fname = f"{tid}.{clean_ext}"
+            ext = clean_ext
+            fpath = os.path.join(OUTPUT_DIR, fname)
+            with open(fpath, "wb") as f:
+                f.write(clean_audio)
+            try:
+                duration = int(round(sf.info(fpath).duration))
+            except Exception:
+                duration = int(payload.get("duration", 270))
+            meta = item["meta"]
+            ver = f" (v{idx + 1})" if len(items) > 1 else ""
+            tracks.insert(0, {
+                "id": tid,
+                "title": f"{title}{ver}",
+                "style": payload.get("style", ""),
+                "lyrics": payload.get("lyrics", ""),
+                "filename": fname,
+                "url": f"/output/{fname}",
+                "format": ext.upper(),
+                "duration": duration,
+                "created_at": time.strftime("%H:%M"),
+                "liked": False,
+                "cover": random.choice(grads),
+                "semantic_tokens": meta.get("semantic_tokens", ""),
+                "abc": meta.get("abc", ""),
+            })
+        save_tracks(tracks)
+    except Exception as e:
+        print(f"[Error] {e}")
+    finally:
+        ACTIVE_JOBS.pop(local_id, None)
+
+@app.post("/api/generate")
+async def generate_song(request: Request):
+    body = await request.json()
+    title = (body.get("title") or "").strip() or "Без названия"
+    style = (body.get("style") or "").strip() or "russian pop, melodic, female vocals"
+    lyrics = (body.get("lyrics") or "").strip()
+    if body.get("instrumental"):
+        lyrics = "[Instrumental]"
+    elif not lyrics:
+        lyrics = "[Verse]\nНочной город светит огнями\nКузька звучит между нами\n[Chorus]\nМы летим сквозь этот ритм\nВся планета с нами спит"
+
+    if not body.get("instrumental"):
+        if "[Fade Out]" not in lyrics and "[End]" not in lyrics:
+            lyrics = lyrics + "\n[Fade Out]\n[End]"
+    req_dur = float(body.get("duration", 240))
+    if body.get("auto_duration", True) and not body.get("instrumental"):
+        req_dur = smart_estimate_duration(lyrics, style, req_dur)
+
+    payload = {
+        "style": style,
+        "lyrics": lyrics,
+        "cot": "full",
+        "duration": req_dur,
+        "steps": int(body.get("steps", 48)),
+        "lm_batch_size": int(body.get("batch_size", 1)),
+        "synth_batch_size": 1,
+        "output_format": body.get("output_format", "wav32"),
+        "mp3_bitrate": 320,
+    }
+    if body.get("semantic_tokens"):
+        payload["semantic_tokens"] = body["semantic_tokens"]
+    if body.get("source_tokens"):
+        payload["source_tokens"] = body["source_tokens"]
+        payload["source_start"] = float(body.get("source_start", 0))
+        payload["source_end"] = float(body.get("source_end", -1))
+
+    local_id = uuid.uuid4().hex[:8]
+    asyncio.create_task(_run_job(local_id, title, payload))
+    return {"job_id": local_id}
+
+@app.post("/api/cancel/{local_id}")
+async def cancel_job(local_id: str):
+    job = ACTIVE_JOBS.pop(local_id, None)
+    if job and job.get("yue_id"):
+        try:
+            async with aiohttp.ClientSession() as session:
+                await session.post(f"{YUE_BASE}/job?id={job['yue_id']}&cancel=1")
+        except Exception:
+            pass
+    return {"ok": True}
+
+def open_browser():
+    time.sleep(1.5)
+    webbrowser.open("http://127.0.0.1:8088")
+
+if __name__ == "__main__":
+    threading.Thread(target=open_browser, daemon=True).start()
+    uvicorn.run(app, host="127.0.0.1", port=8088, log_level="warning")
