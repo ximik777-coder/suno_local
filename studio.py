@@ -286,6 +286,19 @@ async def delete_track(track_id: str):
     save_tracks(kept)
     return {"ok": True}
 
+@app.delete("/api/tracks")
+async def clear_tracks():
+    tracks = load_tracks()
+    for t in tracks:
+        fpath = os.path.join(OUTPUT_DIR, t.get("filename", ""))
+        if os.path.exists(fpath):
+            try:
+                os.remove(fpath)
+            except Exception:
+                pass
+    save_tracks(list())
+    return {"ok": True}
+
 @app.post("/api/tokenize")
 async def tokenize_audio(file: UploadFile = File(...)):
     data = await file.read()

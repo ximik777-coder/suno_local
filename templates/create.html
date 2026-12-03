@@ -1,0 +1,232 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<title>Suno Local Studio</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:#09090b;color:#fafafa;font-family:system-ui,sans-serif;height:100vh;display:flex;flex-direction:column;overflow:hidden}
+.ws{display:flex;flex:1;overflow:hidden}
+.rail{width:68px;background:#0c0c0e;border-right:1px solid #1f1f23;display:flex;flex-direction:column;align-items:center;padding:16px 0;gap:16px}
+.brand{font-weight:900;font-size:17px;color:#f97316}
+.nbtn{width:46px;height:46px;border-radius:12px;border:none;background:transparent;color:#a1a1aa;cursor:pointer;font-size:11px;font-weight:700}
+.nbtn.active,.nbtn:hover{background:#18181b;color:#fff}
+.dot{width:10px;height:10px;border-radius:50%;background:#ef4444;margin-top:auto}.dot.on{background:#22c55e}
+.left{width:370px;background:#0e0e11;border-right:1px solid #1f1f23;padding:16px;display:flex;flex-direction:column;gap:12px;overflow-y:auto}
+.box{background:#141417;border:1px solid #27272a;border-radius:12px;padding:10px;display:flex;flex-direction:column;gap:8px}
+.row{display:flex;justify-content:space-between;align-items:center;font-size:12px;font-weight:700}
+textarea,input[type=text],select{background:transparent;border:none;color:#fff;font-size:13px;outline:none;width:100%;font-family:inherit}
+option{background:#18181b}
+.chips{display:flex;flex-wrap:wrap;gap:5px}
+.chip{background:#1f1f23;border:1px solid #2e2e34;color:#d4d4d8;font-size:11px;padding:3px 8px;border-radius:6px;cursor:pointer}
+.chip:hover{border-color:#f97316;color:#fff}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.cbtn{background:linear-gradient(135deg,#f97316,#ec4899);color:#fff;border:none;border-radius:12px;padding:13px;font-size:15px;font-weight:800;cursor:pointer;margin-top:auto}
+.mid{flex:1;padding:20px;overflow-y:auto;display:flex;flex-direction:column;gap:10px}
+.job{background:#141417;border:1px solid #f97316;border-radius:12px;padding:12px;display:flex;justify-content:space-between;align-items:center}
+.trow{background:#111114;border:1px solid #1f1f23;border-radius:12px;padding:10px 14px;display:flex;align-items:center;gap:12px;cursor:pointer}
+.trow:hover{background:#18181c;border-color:#3f3f46}
+.cov{width:50px;height:50px;border-radius:10px;display:flex;align-items:center;justify-content:center;font-weight:900;flex-shrink:0}
+.right{width:300px;background:#0c0c0e;border-left:1px solid #1f1f23;padding:18px;overflow-y:auto;display:flex;flex-direction:column;gap:12px}
+.bcov{width:100%;aspect-ratio:1/1;border-radius:14px;display:flex;align-items:center;justify-content:center;font-size:36px}
+.lyr{white-space:pre-wrap;font-size:13px;line-height:1.5;color:#d4d4d8;background:#141417;padding:12px;border-radius:10px}
+.bar{height:70px;background:#0e0e11;border-top:1px solid #1f1f23;display:flex;align-items:center;padding:0 20px;gap:16px}
+.pbtn{width:36px;height:36px;border-radius:50%;background:#fff;color:#000;border:none;font-weight:900;cursor:pointer}
+</style>
+</head>
+<body>
+<div class="ws">
+  <div class="rail">
+    <div class="brand">SUNO</div>
+    <button class="nbtn active" onclick="setFlt('all',this)">Create</button>
+    <button class="nbtn" onclick="setFlt('liked',this)">Liked</button>
+    <div id="gDot" class="dot"></div>
+  </div>
+  <div class="left">
+    <div class="row">
+      <div><button id="bCust" class="chip" onclick="setMode('custom')">Custom</button> <button id="bSimp" class="chip" onclick="setMode('simple')">Simple</button></div>
+      <span style="color:#f97316">YuE2-3B CUDA</span>
+    </div>
+    <div class="box"><div class="row"><span>Instrumental</span><input type="checkbox" id="chkInst"></div><div class="row" style="margin-top:4px;color:#22c55e"><span>Smart Producer (Авто-сек + Анти-стык)</span><input type="checkbox" id="chkSmart" checked></div></div>
+    <div id="lyrBox" class="box">
+      <div class="row"><span>Lyrics</span><span style="display:flex;gap:5px;align-items:center"><span id="durEst" style="color:#f97316;font-size:11px"></span><button class="chip" onclick="sampleLyr()">Шаблон</button><button class="chip" onclick="clrLyr()" title="Очистить текст">🗑</button></span></div>
+      <div class="chips">
+        <button class="chip" onclick="addTag('[Intro]')">[Intro]</button>
+        <button class="chip" onclick="addTag('[Verse]')">[Verse]</button>
+        <button class="chip" onclick="addTag('[Chorus]')">[Chorus]</button>
+        <button class="chip" onclick="addTag('[Bridge]')">[Bridge]</button>
+        <button class="chip" onclick="addTag('[Outro]')">[Outro]</button>
+      </div>
+      <textarea id="txtLyr" rows="6" placeholder="Текст песни..."></textarea>
+    </div>
+    <div class="box">
+      <div class="row"><span>Style of Music</span><button class="chip" onclick="clrSt()" title="Очистить теги">🗑</button></div>
+      <div class="chips">
+        <button class="chip" onclick="addSt('russian pop')">russian pop</button>
+        <button class="chip" onclick="addSt('female vocals')">female vocals</button>
+        <button class="chip" onclick="addSt('male vocals')">male vocals</button>
+        <button class="chip" onclick="addSt('synthwave')">synthwave</button>
+        <button class="chip" onclick="addSt('deep house')">deep house</button>
+        <button class="chip" onclick="addSt('rock')">rock</button>
+        <button class="chip" onclick="addSt('pop')">pop</button>
+        <button class="chip" onclick="addSt('ballad')">ballad</button>
+        <button class="chip" onclick="addSt('electronic')">electronic</button>
+        <button class="chip" onclick="addSt('ambient')">ambient</button>
+        <button class="chip" onclick="addSt('120 bpm')">120 bpm</button>
+      </div>
+      <textarea id="txtSt" rows="2" placeholder="russian pop, female vocals, 120 bpm"></textarea>
+    </div>
+    <div class="box"><div class="row"><span>Title</span></div><input type="text" id="txtTit" placeholder="Название трека"></div>
+    <div class="box"><div class="row"><span>Audio Reference</span><span id="refSt">—</span></div><input type="file" accept="audio/*" onchange="upRef(this)"></div>
+    <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px">
+      
+      <div class="box"><span style="font-size:11px">Версии</span><select id="selBat"><option value="1">1 трек</option><option value="2">2 трека</option></select></div>
+      <div class="box"><span style="font-size:11px">Формат</span><select id="selFmt"><option value="wav32" selected>WAV 32-bit (Studio)</option></select></div>
+      <div class="box"><span style="font-size:11px">Шаги</span><select id="selStp"><option value="32">32 (Стандарт)</option><option value="48" selected>48 (Студия)</option><option value="64">64 (Ультра)</option></select></div>
+    </div>
+    <button id="btnCreate" class="cbtn" onclick="createSong()">Create</button>
+  </div>
+  <div class="mid">
+    <div class="row" style="border-bottom:1px solid #18181b;padding-bottom:8px"><h2>My Workspace</h2><div style="display:flex;gap:6px;align-items:center"><button class="chip" onclick="clearAll()" title="Удалить все треки">🗑 Очистить</button><span id="gTxt">...</span></div></div>
+    <div id="jList" style="display:flex;flex-direction:column;gap:8px"></div>
+    <div id="tList" style="display:flex;flex-direction:column;gap:8px"></div>
+  </div>
+  <div class="right">
+    <div id="iCov" class="bcov" style="background:#18181b">♪</div>
+    <h3 id="iTit">Выберите трек</h3>
+    <div id="iSt" style="font-size:12px;color:#a1a1aa">Нажмите на трек в списке</div>
+    <div id="iLyr" class="lyr">Текст песни...</div>
+  </div>
+</div>
+<div class="bar">
+  <div id="pCov" class="cov" style="background:#18181b">♪</div>
+  <div style="width:180px;font-weight:700" id="pTit">Нет трека</div>
+  <button id="ppBtn" class="pbtn" onclick="togglePlay()">></button>
+  <input type="range" id="seek" value="0" style="flex:1;accent-color:#f97316" oninput="seekTo(this.value)">
+  <a id="dlBtn" href="#" download class="chip">Download</a>
+  <audio id="au"></audio>
+</div>
+<script>
+let allTracks = new Array(), flt = "all", refCodes = "", extTokens = "";
+const au = document.getElementById("au");
+["txtLyr","txtSt"].forEach(id=>document.getElementById(id).addEventListener("input",estDur));
+function setMode(m){
+  document.getElementById("bCust").classList.toggle("active", m==="custom");
+  document.getElementById("bSimp").classList.toggle("active", m==="simple");
+  document.getElementById("lyrBox").style.display = m==="simple" ? "none" : "flex";
+}
+function addTag(t){ const a=document.getElementById("txtLyr"); a.value += (a.value?"\n\n":"")+t+"\n"; a.focus(); }
+function addSt(s){
+  const a=document.getElementById("txtSt");
+  const tags=a.value.split(",").map(x=>x.trim()).filter(Boolean);
+  const i=tags.indexOf(s);
+  if(i>=0){ tags.splice(i,1); } else { tags.push(s); }
+  a.value=tags.join(", ");
+}
+function clrLyr(){ document.getElementById("txtLyr").value=""; estDur(); }
+function clrSt(){ document.getElementById("txtSt").value=""; estDur(); }
+function estDur(){
+  const l=document.getElementById("txtLyr").value, s=document.getElementById("txtSt").value, el=document.getElementById("durEst");
+  if(!l.trim()){ el.innerText=""; return; }
+  const v=(l.toLowerCase().match(/[аеёиоуыэюяaeiouy]/g)||[]).length;
+  const sec=(l.match(/\[.*?\]/g)||[]).length;
+  const bm=s.toLowerCase().match(/(\d{2,3})\s*bpm/);
+  const bpm=bm?parseInt(bm[1]):92;
+  let est=(v*0.42+sec*13.5)*(92/Math.max(65,Math.min(160,bpm)))+28;
+  est=Math.max(60,Math.min(300,Math.round(est/5)*5));
+  el.innerText="~"+Math.floor(est/60)+":"+String(Math.round(est%60)).padStart(2,"0");
+}
+async function clearAll(){
+  if(!allTracks.length){ return; }
+  if(!confirm("Удалить ВСЕ треки? Файлы удалятся с диска.")) return;
+  await fetch("/api/tracks",{method:"DELETE"}); refresh();
+}
+function sampleLyr(){ document.getElementById("txtLyr").value="[Verse]\nНеоновый свет на мокром асфальте\nЯ слышу твой голос сквозь шум проводов\n[Chorus]\nДержи этот ритм, не отпускай\nНочь зажигает огни до утра"; }
+async function upRef(i){
+  if(!i.files || !i.files.length) return;
+  document.getElementById("refSt").innerText="Загрузка...";
+  const fd=new FormData(); fd.append("file", i.files.item(0));
+  const r=await fetch("/api/tokenize", {method:"POST", body:fd});
+  const d=await r.json(); refCodes=d.codes||"";
+  document.getElementById("refSt").innerText = refCodes ? "Готово" : "Ошибка";
+}
+async function createSong(ov=null){
+  const btn = document.getElementById("btnCreate");
+  btn.innerText = "Отправка на RTX 3050...";
+  try {
+    const p = ov || {
+      title: document.getElementById("txtTit").value,
+      style: document.getElementById("txtSt").value,
+      lyrics: document.getElementById("txtLyr").value,
+      instrumental: document.getElementById("chkInst").checked, auto_duration: document.getElementById("chkSmart").checked,
+      duration: 270,
+      batch_size: document.getElementById("selBat").value,
+      output_format: document.getElementById("selFmt").value,
+      steps: document.getElementById("selStp").value,
+      source_tokens: refCodes,
+      semantic_tokens: extTokens
+    };
+    extTokens = "";
+    const resp = await fetch("/api/generate", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(p)});
+    if(!resp.ok) alert("Ошибка сервера: " + await resp.text());
+    await refresh();
+  } catch(e) {
+    alert("Ошибка запроса: " + e);
+  } finally {
+    btn.innerText = "Create";
+  }
+}
+async function cancelJob(id){ await fetch("/api/cancel/"+id, {method:"POST"}); refresh(); }
+async function likeTr(e,id){ e.stopPropagation(); await fetch("/api/tracks/"+id+"/like", {method:"POST"}); refresh(); }
+async function delTr(e,id){ e.stopPropagation(); await fetch("/api/tracks/"+id, {method:"DELETE"}); refresh(); }
+function reuseTr(e,id){
+  e.stopPropagation(); const t=allTracks.find(x=>x.id===id); if(!t) return;
+  setMode("custom"); document.getElementById("txtTit").value=t.title;
+  document.getElementById("txtSt").value=t.style; document.getElementById("txtLyr").value=t.lyrics;
+  document.getElementById("txtLyr").focus();
+}
+function wavTr(e,id){
+  e.stopPropagation(); const t=allTracks.find(x=>x.id===id); if(!t) return;
+  createSong({title:t.title+" (WAV)", style:t.style, lyrics:t.lyrics, duration:t.duration, output_format:"wav16", steps:48, semantic_tokens:t.semantic_tokens});
+}
+function pickTr(id){
+  const t=allTracks.find(x=>x.id===id); if(!t) return;
+  document.getElementById("iCov").style.background=t.cover;
+  document.getElementById("iTit").innerText=t.title;
+  document.getElementById("iSt").innerText=t.style;
+  document.getElementById("iLyr").innerText=t.lyrics||"[Instrumental]";
+  document.getElementById("pCov").style.background=t.cover;
+  document.getElementById("pTit").innerText=t.title;
+  document.getElementById("dlBtn").href=t.url;
+  au.src=t.url; au.play(); document.getElementById("ppBtn").innerText="||";
+}
+function togglePlay(){
+  if(!au.src) return;
+  if(au.paused){ au.play(); document.getElementById("ppBtn").innerText="||"; }
+  else { au.pause(); document.getElementById("ppBtn").innerText=">"; }
+}
+au.ontimeupdate = () => { if(au.duration) document.getElementById("seek").value=(au.currentTime/au.duration)*100; };
+function seekTo(v){ if(au.duration) au.currentTime=(v/100)*au.duration; }
+function setFlt(m,b){ flt=m; document.querySelectorAll(".nbtn").forEach(x=>x.classList.remove("active")); b.classList.add("active"); draw(); }
+function draw(){
+  const list = flt==="liked" ? allTracks.filter(t=>t.liked) : allTracks;
+  const box = document.getElementById("tList");
+  if(!list.length){ box.innerHTML="Нажмите Create слева для генерации трека на RTX 3050"; return; }
+  box.innerHTML = list.map(t=>`<div class="trow" onclick="pickTr('${t.id}')"><div class="cov" style="background:${t.cover}">></div><div style="flex:1;min-width:0"><div style="font-weight:700">${t.title}</div><div style="font-size:12px;color:#a1a1aa">${t.style}</div><div style="font-size:11px;color:#71717a">${t.format} • ${t.duration}s</div></div><button class="chip" onclick="reuseTr(event,'${t.id}')">Reuse</button><button class="chip" onclick="wavTr(event,'${t.id}')">WAV</button><button class="chip" onclick="likeTr(event,'${t.id}')">${t.liked?"♥":"♡"}</button><button class="chip" onclick="delTr(event,'${t.id}')">X</button></div>`).join("");
+}
+async function refresh(){
+  try{
+    const h = await(await fetch("/api/health")).json();
+    const d=document.getElementById("gDot"), tx=document.getElementById("gTxt");
+    if(h.status==="online"){ d.classList.add("on"); tx.innerText="RTX 3050 CUDA Online"; tx.style.color="#22c55e"; }
+    else { d.classList.remove("on"); tx.innerText="Запустите yue-server.exe (8087)"; tx.style.color="#ef4444"; }
+    const data = await(await fetch("/api/tracks")).json();
+    allTracks = data.tracks || new Array();
+    document.getElementById("jList").innerHTML = (data.active_jobs || new Array()).map(j=>`<div class="job"><div><b>Генерация: ${j.title}</b><div style="font-size:12px;color:#a1a1aa">${j.style}</div></div><button class="chip" onclick="cancelJob('${j.id}')">Отмена</button></div>`).join("");
+    draw();
+  } catch(e){}
+}
+refresh(); setInterval(refresh, 3000);
+</script>
+</body>
+</html>
