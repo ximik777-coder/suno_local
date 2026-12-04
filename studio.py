@@ -524,14 +524,18 @@ async def _run_super_job(local_id, title, style, lyrics, body):
                     if local_id not in ACTIVE_JOBS:
                         return
                     try:
-                        voc_dur = max(10.0, min(sec_dur, sf.info(io.BytesIO(inst)).duration - 1.0))
+                        inst_dur_dbg = sf.info(io.BytesIO(inst)).duration
                     except Exception:
-                        voc_dur = sec_dur
+                        inst_dur_dbg = -1.0
+                    cap_inst = inst_dur_dbg - 1.0 if inst_dur_dbg > 0 else sec_dur
+                    voc_dur = max(10.0, min(sec_dur, cap_inst))
+                    print(f"[Super] chunk {i + 1} ({tag}): inst={inst_dur_dbg:.1f}s sec={sec_dur:.1f}s voc_dur={voc_dur:.1f}s")
                     ACTIVE_JOBS[local_id]["stage"] = f"Кусок {i + 1}/{len(sections)} ({tag}): токенизация"
                     codes = await _yue_tokenize(session, inst)
                     if codes:
                         n_codes = len([x for x in codes.split(",") if x.strip()])
                         voc_dur = max(10.0, min(voc_dur, n_codes / 25.0 - 0.5))
+                        print(f"[Super] chunk {i + 1} ({tag}): codes={n_codes} voc_dur={voc_dur:.1f}s")
                 src_start, src_end = sec_lens[-1], sec_lens[-1] + voc_dur
                 sec_lens.append(src_end)
                 ACTIVE_JOBS[local_id]["stage"] = f"Кусок {i + 1}/{len(sections)} ({tag}): вокал"
@@ -541,7 +545,23 @@ async def _run_super_job(local_id, title, style, lyrics, body):
                         vp.update({"source_tokens": codes, "source_start": 0.0, "source_end": -1.0})
                     else:
                         vp.update({"source_tokens": codes, "source_start": src_start, "source_end": src_end})
-                voc = await _yue_synth(session, vp)
+                try:
+                    voc = await _yue_synth(session, vp)
+                except RuntimeError as e:
+                    if not codes:
+                        raise
+                    n_codes_dbg = len([x for x in codes.split(",") if x.strip()])
+                    print(f"[Super] chunk {i + 1}: vocal with binding failed ({e}); codes={n_codes_dbg}, voc_dur={voc_dur:.1f}s; retrying without source tokens")
+                    ACTIVE_JOBS[local_id]["stage"] = f"Кусок {i + 1}/{len(sections)} ({tag}): вокал без привязки"
+                    vp2 = dict(vp)
+                    vp2.pop("source_tokens", None)
+                    vp2.pop("source_start", None)
+                    vp2.pop("source_end", None)
+                    vp2["duration"] = sec_dur
+                    vp2["cot"] = "full"
+                    voc = await _yue_synth(session, vp2)
+                    vp = vp2
+                    codes = ""
                 if local_id not in ACTIVE_JOBS:
                     return
                 data, sr = sf.read(io.BytesIO(voc), always_2d=True)
