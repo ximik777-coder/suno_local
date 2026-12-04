@@ -341,14 +341,39 @@ async def tokenize_audio(file: UploadFile = File(...)):
                     return {"codes": payload.get("codes", "")}
     return {"codes": ""}
 
-def _split_sections(lyrics: str, max_secs: int = 5):
+_TAG_RU_EN = {
+    "интро": "Intro",
+    "куплет": "Verse",
+    "припев": "Chorus",
+    "пре-припев": "Pre-Chorus",
+    "предприпев": "Pre-Chorus",
+    "бридж": "Bridge",
+    "финал": "Final Chorus",
+    "аутро": "Outro",
+    "проигрыш": "Interlude",
+    "инструментал": "Instrumental",
+    "конец": "End",
+    "затухание": "Fade Out",
+}
+
+def _norm_tag(tag: str) -> str:
+    t = tag.strip()
+    low = t.lower()
+    if low in _TAG_RU_EN:
+        return _TAG_RU_EN[low]
+    parts = low.split(None, 1)
+    if len(parts) == 2 and parts[0] in _TAG_RU_EN and any(c.isdigit() for c in parts[1]):
+        return f"{_TAG_RU_EN[parts[0]]} {parts[1].strip()}"
+    return t
+
+def _split_sections(lyrics: str, max_secs: int = 12):
     sections, cur_tag, cur = list(), None, list()
     for ln in lyrics.strip().splitlines():
         m = re.match(r"^\s*\[(.+?)\]\s*$", ln)
         if m:
             if cur and "\n".join(cur).strip():
                 sections.append((cur_tag or "Verse", "\n".join(cur).strip()))
-            cur_tag, cur = m.group(1), list()
+            cur_tag, cur = _norm_tag(m.group(1)), list()
         else:
             cur.append(ln)
     if cur and "\n".join(cur).strip():
