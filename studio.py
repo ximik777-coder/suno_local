@@ -45,17 +45,15 @@ import soundfile as sf
 
 import re
 
-def smart_estimate_duration(lyrics: str, style: str, user_dur: float) -> float:
+def smart_estimate_duration(lyrics: str, style: str, user_dur: float, floor: float = 60.0, cap: float = 300.0) -> float:
     if not lyrics or lyrics.strip() == "[Instrumental]":
         return user_dur
     vowels = len(re.findall(r"[аеёиоуыэюяaeiouy]", lyrics.lower()))
-    sections = len(re.findall(r"\[.*?\]", lyrics))
     bpm_match = re.search(r"(\d{2,3})\s*bpm", style.lower())
     bpm = int(bpm_match.group(1)) if bpm_match else 92
-    tempo_factor = 92.0 / max(65, min(160, bpm))
-    est = (vowels * 0.42 + sections * 13.5) * tempo_factor + 28.0
-    est = max(60.0, min(300.0, round(est / 5.0) * 5.0))
-    return float(est)
+    tempo_factor = min(1.35, max(0.8, 128.0 / max(65, min(160, bpm))))
+    est = (11.0 + vowels * 0.65) * tempo_factor
+    return float(max(floor, min(est, cap)))
 
 def soft_limit(data, threshold=0.92, ceiling=0.99):
     out = data.copy()
@@ -458,7 +456,42 @@ def _chunk_is_dead(data, sr) -> bool:
         return True
     if float(np.mean(env < 0.015)) > 0.55 and float(np.mean(env > 0.05)) < 0.1:
         return True
-    return float(np.mean(np.abs(data) > 0.99)) > 0.08
+    if float(np.mean(np.abs(data) > 0.99)) > 0.08:
+        return True
+    tail = data[-int(0.3 * sr):]
+    tail_rms = float(np.sqrt(np.mean(tail**2)))
+    return tail_rms > 0.6 * float(np.max(env))
+
+def _trim_loop_tail(data, sr):
+    env = _rms_env(data, sr, 0.1)
+    n = len(env)
+    tail_len = min(n, 200)
+    seg = env[-tail_len:]
+    if n < 100:
+        return data
+    best_p, best_c = 0, 0.0
+    for p in range(20, 80):
+        a, b = seg[p:], seg[:-p]
+        if len(a) < 50:
+            break
+        c = float(np.corrcoef(a, b)[0, 1])
+        if c > best_c:
+            best_p, best_c = p, c
+    if best_c > 0.9:
+        best_p = min(p for p in range(20, 80) if p <= len(seg) - 50 and float(np.corrcoef(seg[p:], seg[:-p])[0, 1]) >= best_c - 0.02)
+        cut = len(data) - best_p * int(0.1 * sr) * 2
+        if cut > len(data) * 0.5:
+            print(f"[Postprocess] loop tail detected (period {best_p * 0.1:.1f}s, corr {best_c:.2f}): trimmed {(len(data) - cut) / sr:.1f}s")
+            return data[:cut]
+    return data
+
+def _final_fade(data, sr, dur=2.0):
+    n = int(dur * sr)
+    if len(data) <= n:
+        return data
+    out = data.copy()
+    out[-n:] *= np.linspace(1.0, 0.0, n)[:, None]
+    return out
 
 def glue_chunks(buffers, sr, xf: float = 0.4):
     nch = max(b.shape[1] for b in buffers)
@@ -586,7 +619,7 @@ async def _run_super_job(local_id, title, style, lyrics, body):
     steps = int(body.get("steps", 48))
     sections = _split_sections(lyrics)
     ext_codes = (body.get("source_tokens") or "").strip()
-    sec_durs = [min(smart_estimate_duration(f"[{tag}]\n{text}", style, 60.0), 90.0) for tag, text in sections]
+    sec_durs = [smart_estimate_duration(f"[{tag}]\n{text}", style, 30.0, floor=25.0, cap=90.0) for tag, text in sections]
     minus_name = None
     ACTIVE_JOBS[local_id] = {"id": local_id, "yue_id": "", "title": f"{title} 🏆", "style": style, "stage": f"План: {len(sections)} кусков"}
     try:
@@ -707,6 +740,8 @@ async def _run_super_job(local_id, title, style, lyrics, body):
             if not chunks:
                 raise RuntimeError("нет кусков")
             glued = await asyncio.to_thread(glue_chunks, chunks, sr_ref)
+            glued = await asyncio.to_thread(_trim_loop_tail, glued, sr_ref)
+            glued = await asyncio.to_thread(_final_fade, glued, sr_ref)
             glued = await asyncio.to_thread(lambda g: soft_limit(de_ess(g, sr_ref)), glued)
             buf = io.BytesIO()
             sf.write(buf, glued, sr_ref, format="WAV", subtype="FLOAT")
