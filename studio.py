@@ -53,6 +53,16 @@ class _Tee:
         except Exception:
             pass
 
+    def isatty(self):
+        try:
+            return sys.__stdout__.isatty()
+        except Exception:
+            return False
+
+    @property
+    def encoding(self):
+        return getattr(sys.__stdout__, "encoding", "utf-8")
+
 sys.stdout = _Tee()
 
 def _dump_job_log(job, local_id):
