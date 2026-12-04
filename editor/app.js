@@ -33,6 +33,7 @@ document.getElementById("app").innerHTML = `
     <button onclick="mPreset('bass')">🔥 Бас</button>
     <button onclick="mPreset('ott')">⚡ OTT</button>
     <button onclick="mPreset('yue2')">🎧 YuE2 Cleanup</button>
+    <button onclick="mPreset('yue2v2')">🧼 YuE2 v2</button>
     <button onclick="mPreset('flat')">🔄 Сброс</button>
     <button id="bTail" onclick="trimSoloTail()" disabled>✂️ Соло-хвост</button>
     <span style="font-size:11px;color:#4fc3f7;font-weight:700;margin-left:6px">💾 СЛОТЫ:</span>
@@ -194,7 +195,7 @@ window.setSG = m => {
 $("sgA").className = "on-amb";
 
 window.eqPreset=n=>{
-  const a=n==="smile"?Array.of(4,3,1,-1.5,-2.5,-1.5,1,2.5,4,4.5):n==="voice"?Array.of(-4,-2,0,-1.5,1,2.5,3.5,3,1.5,0):n==="warm"?Array.of(3,2.5,1.5,.5,0,-.5,-1.5,-2.5,-3.5,-4):n==="air"?Array.of(0,0,0,0,0,.5,1.5,3,4.5,5.5):Array.of(0,0,0,0,0,0,0,0,0,0);
+  const a=n==="smile"?Array.of(4,3,1,-1.5,-2.5,-1.5,1,2.5,4,4.5):n==="voice"?Array.of(-4,-2,0,-1.5,1,2.5,3.5,3,1.5,0):n==="warm"?Array.of(3,2.5,1.5,.5,0,-.5,-1.5,-2.5,-3.5,-4):n==="air"?Array.of(0,0,0,0,0,.5,1.5,3,4.5,5.5):n==="yue2v2"?Array.of(1.5,0,-1,-2.5,-1,0,1,2,3.5,4.5):Array.of(0,0,0,0,0,0,0,0,0,0);
   for(let i=0;i<10;i++){const v=a.at(i);eqG.set(Float32Array.of(v),i);$(`es${i}`).value=v;$(`ev${i}`).textContent=(v>0?"+":"")+v;}drawEq();sched();
 };
 const sched=()=>{clearTimeout(tmr);tmr=setTimeout(runDSP,350);};
@@ -214,9 +215,10 @@ window.mPreset=t=>{
           t==="bass"?Array.of(35,17500,-60,-2,40,55,30,5.5,15,16,0.2,1.5,130,5,65):
           t==="ott"?Array.of(45,18500,-58,-4,80,35,25,6.0,5,16,0.1,1.0,125,6,50):
           t==="yue2"?Array.of(75,17000,-85,-4,0,0,10,2.5,0,16,0.2,2.0,105,0,0):
+          t==="yue2v2"?Array.of(90,17000,-85,-4,0,0,8,2.5,0,16,0.2,2.0,108,0,0):
                     Array.of(20,20000,-85,0,0,0,0,1,0,16,0,0,100,0,0);
   for(let i=0;i<15;i++)$(slIds.at(i)).value=p.at(i);
-  eqPreset(t==="folk"||t==="ott"?"smile":t==="vocal"?"voice":t==="bass"?"warm":"zero");updL();
+  eqPreset(t==="folk"||t==="ott"?"smile":t==="vocal"?"voice":t==="bass"?"warm":t==="yue2v2"?"yue2v2":"zero");updL();
 };
 
 function analyzeAudio(buf){

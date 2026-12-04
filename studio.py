@@ -267,6 +267,9 @@ async def check_health():
 
 @app.get("/api/tracks")
 async def api_tracks():
+    now = time.time()
+    for k in [k for k, v in ACTIVE_JOBS.items() if v.get("failed_at") and now - v["failed_at"] > 900]:
+        ACTIVE_JOBS.pop(k, None)
     return {"tracks": load_tracks(), "active_jobs": list(ACTIVE_JOBS.values())}
 
 @app.post("/api/tracks/{track_id}/like")
@@ -376,23 +379,65 @@ def _split_sections(lyrics: str, max_secs: int = 5):
             sections = [("Verse", g) for g in groups]
     return sections[:max_secs]
 
+def _rms_env(data, sr, win_s: float):
+    w = max(1, int(win_s * sr))
+    n = len(data) // w
+    if n < 1:
+        return np.zeros(1)
+    return np.sqrt(np.mean(np.mean(data[:n * w] ** 2, axis=1).reshape(n, w), axis=1))
+
+def _fade_out_pos(b, sr, ov):
+    search = min(int(1.2 * sr), max(len(b) - ov, 1))
+    tail = b[len(b) - search:]
+    env = _rms_env(tail, sr, 0.1)
+    k = int(np.argmin(env)) if len(env) else 0
+    pos = len(b) - search + int(k * search / max(1, len(env)))
+    return max(0, min(pos, len(b) - ov))
+
+def _fade_in_pos(b, sr, ov):
+    search = min(int(1.2 * sr), max(len(b) - ov, 1))
+    head = b[:search]
+    env = _rms_env(head, sr, 0.1)
+    if len(env) < 2:
+        return 0
+    onset = int((int(np.argmax(np.diff(env))) + 1) * search / len(env))
+    return max(0, min(onset - ov, len(b) - ov))
+
+def _chunk_is_dead(data, sr) -> bool:
+    env = _rms_env(data, sr, 0.5)
+    if len(env) < 4:
+        return False
+    if float(np.max(env)) < 0.02:
+        return True
+    if float(np.mean(env < 0.015)) > 0.55 and float(np.mean(env > 0.05)) < 0.1:
+        return True
+    return float(np.mean(np.abs(data) > 0.99)) > 0.08
+
 def glue_chunks(buffers, sr, xf: float = 0.4):
     nch = max(b.shape[1] for b in buffers)
     ov = max(1, min(int(xf * sr), min(len(b) for b in buffers)))
-    total = sum(len(b) for b in buffers) - ov * (len(buffers) - 1)
-    out = np.zeros((total, nch), dtype=np.float64)
-    pos = 0
-    for k, b in enumerate(buffers):
+    pieces = list()
+    for b in buffers:
         if b.shape[1] < nch:
             b = np.concatenate([b, np.repeat(b[:, -1:], nch - b.shape[1], axis=1)], axis=1)
+        pieces.append(b.astype(np.float64))
+    fo = [_fade_out_pos(pieces[k], sr, ov) for k in range(len(pieces) - 1)]
+    fi = [min(_fade_in_pos(pieces[k + 1], sr, ov), fo[k] - 1) for k in range(len(pieces) - 1)]
+    total = max(1, sum(fo[k] - fi[k] for k in range(len(pieces) - 1)) + len(pieces[-1]))
+    out = np.zeros((total, nch))
+    pos = 0
+    for k, b in enumerate(pieces):
         L = len(b)
         w = np.ones((L, 1))
+        if k < len(pieces) - 1:
+            w[fo[k]:] = 0.0
+            w[fo[k]:fo[k] + ov] = np.cos(np.linspace(0.0, np.pi / 2, ov))[:, None]
         if k > 0:
-            w[:ov] *= np.sin(np.linspace(0.0, np.pi / 2, ov))[:, None]
-        if k < len(buffers) - 1:
-            w[L - ov:] *= np.cos(np.linspace(0.0, np.pi / 2, ov))[:, None]
+            w[:fi[k - 1]] = 0.0
+            w[fi[k - 1]:fi[k - 1] + ov] = np.sin(np.linspace(0.0, np.pi / 2, ov))[:, None]
         out[pos:pos + L] += b * w
-        pos += L - (ov if k < len(buffers) - 1 else 0)
+        if k < len(pieces) - 1:
+            pos += fo[k] - fi[k]
     return out
 
 def _fit_sample_rate(data, sr, target_sr):
@@ -454,26 +499,60 @@ async def _yue_tokenize(session, audio_bytes) -> str:
 async def _run_super_job(local_id, title, style, lyrics, body):
     steps = int(body.get("steps", 48))
     sections = _split_sections(lyrics)
+    ext_codes = (body.get("source_tokens") or "").strip()
     ACTIVE_JOBS[local_id] = {"id": local_id, "yue_id": "", "title": f"{title} 🏆", "style": style, "stage": f"План: {len(sections)} кусков"}
     try:
         async with aiohttp.ClientSession() as session:
-            chunks, sr_ref, qc = list(), None, list()
+            chunks, sr_ref, qc, sec_lens = list(), None, list(), [0.0]
             for i, (tag, text) in enumerate(sections):
                 if local_id not in ACTIVE_JOBS:
                     return
                 sec_lyr = f"[{tag}]\n{text}"
                 sec_dur = min(smart_estimate_duration(sec_lyr, style, 60.0), 90.0)
-                ACTIVE_JOBS[local_id]["stage"] = f"Кусок {i + 1}/{len(sections)} ({tag}): минус"
-                inst = await _yue_synth(session, {"style": style, "lyrics": "[Instrumental]", "cot": "full", "duration": sec_dur, "steps": steps, "lm_batch_size": 1, "synth_batch_size": 1, "output_format": "wav32"})
+                inst, codes = None, ""
+                if ext_codes:
+                    n_all = len([x for x in ext_codes.split(",") if x.strip()])
+                    off = sec_lens[-1]
+                    voc_dur = min(sec_dur, max(5.0, n_all / 25.0 - off - 0.5))
+                    if voc_dur < 5.0:
+                        print(f"[Super] external minus exhausted at {off:.1f}s, chunk {i + 1}/{len(sections)} skipped")
+                        break
+                    codes = ext_codes
+                else:
+                    ACTIVE_JOBS[local_id]["stage"] = f"Кусок {i + 1}/{len(sections)} ({tag}): минус"
+                    inst = await _yue_synth(session, {"style": style, "lyrics": "[Instrumental]", "cot": "full", "duration": sec_dur, "steps": steps, "lm_batch_size": 1, "synth_batch_size": 1, "output_format": "wav32"})
+                    if local_id not in ACTIVE_JOBS:
+                        return
+                    try:
+                        voc_dur = max(10.0, min(sec_dur, sf.info(io.BytesIO(inst)).duration - 1.0))
+                    except Exception:
+                        voc_dur = sec_dur
+                    ACTIVE_JOBS[local_id]["stage"] = f"Кусок {i + 1}/{len(sections)} ({tag}): токенизация"
+                    codes = await _yue_tokenize(session, inst)
+                    if codes:
+                        n_codes = len([x for x in codes.split(",") if x.strip()])
+                        voc_dur = max(10.0, min(voc_dur, n_codes / 25.0 - 0.5))
+                src_start, src_end = sec_lens[-1], sec_lens[-1] + voc_dur
+                sec_lens.append(src_end)
+                ACTIVE_JOBS[local_id]["stage"] = f"Кусок {i + 1}/{len(sections)} ({tag}): вокал"
+                vp = {"style": style, "lyrics": sec_lyr + "\n[Fade Out]\n[End]", "cot": "full", "duration": voc_dur, "steps": steps, "lm_batch_size": 1, "synth_batch_size": 1, "output_format": "wav32"}
+                if codes:
+                    if inst is not None:
+                        vp.update({"source_tokens": codes, "source_start": 0.0, "source_end": -1.0})
+                    else:
+                        vp.update({"source_tokens": codes, "source_start": src_start, "source_end": src_end})
+                voc = await _yue_synth(session, vp)
                 if local_id not in ACTIVE_JOBS:
                     return
-                ACTIVE_JOBS[local_id]["stage"] = f"Кусок {i + 1}/{len(sections)} ({tag}): токенизация"
-                codes = await _yue_tokenize(session, inst)
-                ACTIVE_JOBS[local_id]["stage"] = f"Кусок {i + 1}/{len(sections)} ({tag}): вокал"
-                vp = {"style": style, "lyrics": sec_lyr + "\n[Fade Out]\n[End]", "cot": "full", "duration": sec_dur, "steps": steps, "lm_batch_size": 1, "synth_batch_size": 1, "output_format": "wav32"}
-                if codes:
-                    vp.update({"source_tokens": codes, "source_start": 0.0, "source_end": -1.0})
-                voc = await _yue_synth(session, vp)
+                data, sr = sf.read(io.BytesIO(voc), always_2d=True)
+                retried = False
+                if _chunk_is_dead(data, sr):
+                    ACTIVE_JOBS[local_id]["stage"] = f"Кусок {i + 1}/{len(sections)} ({tag}): брак, перегенерация"
+                    voc = await _yue_synth(session, vp)
+                    if local_id not in ACTIVE_JOBS:
+                        return
+                    data, sr = sf.read(io.BytesIO(voc), always_2d=True)
+                    retried = True
                 data, sr = sf.read(io.BytesIO(voc), always_2d=True)
                 if sr_ref is None:
                     sr_ref = sr
@@ -481,12 +560,12 @@ async def _run_super_job(local_id, title, style, lyrics, body):
                     data, sr = _fit_sample_rate(data, sr, sr_ref)
                 data = trim_parasitic_tail(data, sr)
                 n_seams = smooth_seams(data, sr)
-                qc.append({"chunk": i + 1, "tag": tag, "seams": n_seams, "ref": bool(codes)})
+                qc.append({"chunk": i + 1, "tag": tag, "seams": n_seams, "ref": bool(codes), "retry": retried})
                 chunks.append(data.astype(np.float32))
             if not chunks:
                 raise RuntimeError("нет кусков")
-            glued = glue_chunks(chunks, sr_ref)
-            glued = soft_limit(de_ess(glued, sr_ref))
+            glued = await asyncio.to_thread(glue_chunks, chunks, sr_ref)
+            glued = await asyncio.to_thread(lambda g: soft_limit(de_ess(g, sr_ref)), glued)
             buf = io.BytesIO()
             sf.write(buf, glued, sr_ref, format="WAV", subtype="FLOAT")
             tid = uuid.uuid4().hex[:10]
@@ -528,8 +607,9 @@ async def _run_super_job(local_id, title, style, lyrics, body):
         print(f"[Super] {e}")
         if local_id in ACTIVE_JOBS:
             ACTIVE_JOBS[local_id]["stage"] = f"Ошибка: {e}"
+            ACTIVE_JOBS[local_id]["failed_at"] = time.time()
             await asyncio.sleep(10)
-    finally:
+    else:
         ACTIVE_JOBS.pop(local_id, None)
 
 async def _run_job(local_id, title, payload):
