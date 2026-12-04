@@ -239,6 +239,9 @@ def _snap_beat(pos: int, sr: int, bpm: float, div: int = 2) -> int:
         return pos
     return int(round(pos / step)) * step
 
+def _binding_window(avail_s: float) -> float:
+    return max(2.0, min(8.0, avail_s - 2.5))
+
 def smooth_seams(data, sr, bpm: float = 120.0):
     rms = np.sqrt(np.mean(data**2, axis=1))
     hop = int(0.25 * sr)
@@ -1063,22 +1066,28 @@ async def _run_super_job(local_id, title, style, lyrics, body):
                         n_codes = len([x for x in codes.split(",") if x.strip()])
                         voc_dur = max(10.0, min(voc_dur, n_codes / 25.0 - 2.5))
                         print(f"[Super] chunk {i + 1} ({tag}): codes={n_codes} voc_dur={voc_dur:.1f}s")
-                tail_pad = 2.5 if (codes and inst is None) else 0.0
                 src_start = sec_lens[-1]
-                src_end = src_start + voc_dur + tail_pad
-                if codes and inst is None:
-                    src_end = min(src_end + 5.0, minus_len_s)
-                sec_lens.append(src_start + voc_dur + tail_pad)
+                if inst is not None:
+                    window = _binding_window(inst_dur_dbg if inst_dur_dbg > 0 else sec_dur)
+                    voc_dur = max(10.0, sec_dur - window)
+                else:
+                    window = _binding_window(avail)
+                    voc_dur = max(5.0, min(sec_dur - window, avail - window - 2.5))
+                if codes:
+                    sec_lens.append(src_start + window)
+                    total_dur = window + voc_dur
+                    src_end = src_start + window
+                else:
+                    sec_lens.append(src_start + voc_dur)
+                    total_dur = voc_dur
+                    src_end = src_start + voc_dur
                 ACTIVE_JOBS[local_id]["stage"] = f"Кусок {i + 1}/{len(sections)} ({tag}): вокал"
-                vp = {"style": style, "lyrics": sec_lyr + "\n[Fade Out]\n[End]", "cot": "full", "duration": voc_dur + tail_pad, "steps": steps, "lm_batch_size": 1, "synth_batch_size": 1, "output_format": "wav32"}
+                vp = {"style": style, "lyrics": sec_lyr + "\n[Fade Out]\n[End]", "cot": "full", "duration": total_dur, "steps": steps, "lm_batch_size": 1, "synth_batch_size": 1, "output_format": "wav32"}
                 if seed > 0:
                     vp["seed"] = seed
                     vp["lm_seed"] = seed
                 if codes:
-                    if inst is not None:
-                        vp.update({"source_tokens": codes, "source_start": 0.0, "source_end": -1.0})
-                    else:
-                        vp.update({"source_tokens": codes, "source_start": src_start, "source_end": src_end})
+                    vp.update({"source_tokens": codes, "source_start": src_start, "source_end": src_end})
                 try:
                     voc = await _yue_synth(session, vp)
                 except RuntimeError as e:
