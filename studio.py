@@ -888,7 +888,12 @@ async def _run_super_job(local_id, title, style, lyrics, body):
     _CURRENT_JOB.append(local_id)
     try:
         async with aiohttp.ClientSession() as session:
-            if body.get("ace_minus") and not ext_codes and sections:
+            user_abc = (body.get("abc") or "").strip()
+            if user_abc:
+                abc_score = user_abc
+                print(f"[Super] custom score mode (MIDI-first): {len(user_abc.splitlines())} lines, skipping ACE minus and transcribe")
+            m_dur = -1.0
+            if body.get("ace_minus") and not ext_codes and sections and not user_abc:
                 total_dur = min(sum(sec_durs) + 10.0, 570.0)
                 ace_cap = re.sub(r"[a-z\u0430-\u044f\u0451\-]*\s*vocal[a-z\u0430-\u044f\u0451]*(\s+(in|на)\s+[a-z\u0430-\u044f\u0451]+)?", "", style, flags=re.I)
                 ace_cap = re.sub(r"\s*,\s*", ", ", ace_cap).strip(" ,;")
@@ -927,6 +932,13 @@ async def _run_super_job(local_id, title, style, lyrics, body):
                     ext_codes = await _yue_tokenize_long(session, minus)
                     if not ext_codes:
                         print("[Super] ACE minus tokenize failed, falling back to YuE2 minus per chunk")
+            if abc_score:
+                try:
+                    with open(os.path.join(OUTPUT_DIR, f"{local_id}-score.abc"), "w", encoding="utf-8") as f:
+                        f.write(abc_score.rstrip() + "\n")
+                    print(f"[Super] score saved: output/{local_id}-score.abc")
+                except Exception as e:
+                    print(f"[Super] score save failed: {e}")
             ace_minus_file = minus_name if body.get("ace_minus") else None
             chunks, sr_ref, qc, sec_lens = list(), None, list(), [0.0]
             if abc_score:
@@ -1085,8 +1097,10 @@ async def _run_super_job(local_id, title, style, lyrics, body):
                 with open(os.path.join(OUTPUT_DIR, cfname), "wb") as f:
                     sf.write(f, d, sr_ref, format="WAV", subtype="FLOAT")
                 chunk_files.append({"tag": q["tag"], "url": f"/output/{cfname}"})
+            if abc_score:
+                chunk_files.insert(0, {"tag": "\U0001f3bc \u041f\u0430\u0440\u0442\u0438\u0442\u0443\u0440\u0430", "url": f"/output/{local_id}-score.abc"})
             if ace_minus_file:
-                chunk_files.insert(0, {"tag": "🧟 ACE минус", "url": f"/output/{ace_minus_file}"})
+                chunk_files.insert(1, {"tag": "🧟 ACE минус", "url": f"/output/{ace_minus_file}"})
             duration = int(round(sf.info(os.path.join(OUTPUT_DIR, fname)).duration))
             tracks = load_tracks()
             tracks.insert(0, {
@@ -1106,7 +1120,7 @@ async def _run_super_job(local_id, title, style, lyrics, body):
                     "linear-gradient(135deg, #10b981, #f97316)",
                 ]),
                 "semantic_tokens": "",
-                "abc": "",
+                "abc": abc_score,
                 "qc": qc,
                 "chunks": chunk_files,
             })
@@ -1235,6 +1249,8 @@ async def generate_song(request: Request):
         "synth_batch_size": 1,
         "output_format": body.get("output_format", "wav32"),
     }
+    if (body.get("abc") or "").strip():
+        payload["abc"] = body["abc"].strip()
     if body.get("semantic_tokens"):
         payload["semantic_tokens"] = body["semantic_tokens"]
     if body.get("source_tokens"):
