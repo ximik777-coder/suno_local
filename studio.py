@@ -868,6 +868,27 @@ async def _yue_transcribe(session, audio_bytes):
                 return (payload.get("abc") or "").strip()
     return ""
 
+def _abc_duration(abc):
+    qpm, beats, body, bars = 120.0, 4.0, False, 0
+    for ln in abc.splitlines():
+        if not body and len(ln) >= 2 and ln[0].isalpha() and ln[1] == ":":
+            m = re.match(r"Q:\s*\d+/\d+\s*=\s*(\d+(?:\.\d+)?)", ln)
+            if m:
+                qpm = float(m.group(1))
+            else:
+                m = re.match(r"Q:\s*(\d+(?:\.\d+)?)", ln)
+                if m:
+                    qpm = float(m.group(1))
+            m = re.match(r"M:\s*(\d+)\s*/\s*\d+", ln)
+            if m:
+                beats = max(2.0, float(m.group(1)))
+            continue
+        body = True
+        if ln.strip().startswith("%"):
+            continue
+        bars += ln.count("|")
+    return bars * beats * 60.0 / max(30.0, qpm)
+
 def _abc_slice(abc, start_s, dur_s):
     lines = abc.splitlines()
     header, body = list(), list()
@@ -976,11 +997,13 @@ async def _run_super_job(local_id, title, style, lyrics, body):
             ace_minus_file = minus_name if body.get("ace_minus") else None
             chunks, sr_ref, qc, sec_lens = list(), None, list(), [0.0]
             if abc_score:
-                avail = max(0.0, m_dur - 5.0) if m_dur > 0 else 0.0
+                score_dur = _abc_duration(abc_score)
+                avail = max(0.0, m_dur - 5.0) if m_dur > 0 else max(0.0, score_dur - 3.0)
                 total = sum(sec_durs)
                 if total > avail > 0:
                     sec_durs = [d * avail / total for d in sec_durs]
-                    print(f"[Super] external minus shorter than lyrics plan ({avail:.0f}s < {total:.0f}s): sections scaled x{avail / total:.2f}")
+                    src = "external minus" if m_dur > 0 else f"score ({score_dur:.0f}s)"
+                    print(f"[Super] {src} shorter than lyrics plan ({avail:.0f}s < {total:.0f}s): sections scaled x{avail / total:.2f}")
             elif ext_codes:
                 avail = len([x for x in ext_codes.split(",") if x.strip()]) / 25.0 - 5.0
                 total = sum(sec_durs)
@@ -1134,7 +1157,7 @@ async def _run_super_job(local_id, title, style, lyrics, body):
                 chunks.append(data.astype(np.float32))
             if not chunks:
                 raise RuntimeError("нет кусков")
-            glued = await asyncio.to_thread(glue_chunks, chunks, sr_ref, 0.4, bpm)
+            glued = await asyncio.to_thread(glue_chunks, chunks, sr_ref, 0.6 if abc_score else 0.4, bpm)
             glued = await asyncio.to_thread(_trim_silence_gaps, glued, sr_ref)
             glued = await asyncio.to_thread(_trim_loop_tail, glued, sr_ref)
             glued = await asyncio.to_thread(_final_fade, glued, sr_ref)
@@ -1180,7 +1203,7 @@ async def _run_super_job(local_id, title, style, lyrics, body):
                 "chunks": chunk_files,
             })
             save_tracks(tracks)
-            print(f"[Super] done: {len(sections)} chunks, qc={qc}")
+            print(f"[Super] done: {len(chunks)} chunks generated, qc={qc}")
     except Exception as e:
         traceback.print_exc()
         print(f"[Super] {e}")
