@@ -61,19 +61,6 @@ option{background:#18181b}
     </div>
     <div class="box">
       <div class="row"><span>Style of Music</span><button class="chip" onclick="clrSt()" title="Очистить теги">🗑</button></div>
-      <div class="chips">
-        <button class="chip" onclick="addSt('russian pop')">russian pop</button>
-        <button class="chip" onclick="addSt('female vocals')">female vocals</button>
-        <button class="chip" onclick="addSt('male vocals')">male vocals</button>
-        <button class="chip" onclick="addSt('synthwave')">synthwave</button>
-        <button class="chip" onclick="addSt('deep house')">deep house</button>
-        <button class="chip" onclick="addSt('rock')">rock</button>
-        <button class="chip" onclick="addSt('pop')">pop</button>
-        <button class="chip" onclick="addSt('ballad')">ballad</button>
-        <button class="chip" onclick="addSt('electronic')">electronic</button>
-        <button class="chip" onclick="addSt('ambient')">ambient</button>
-        <button class="chip" onclick="addSt('120 bpm')">120 bpm</button>
-      </div>
       <textarea id="txtSt" rows="2" placeholder="russian pop, female vocals, 120 bpm"></textarea>
     </div>
     <div class="box"><div class="row"><span>Title</span></div><input type="text" id="txtTit" placeholder="Название трека"></div>
@@ -117,13 +104,6 @@ function setMode(m){
   document.getElementById("lyrBox").style.display = m==="simple" ? "none" : "flex";
 }
 function addTag(t){ const a=document.getElementById("txtLyr"); a.value += (a.value?"\n\n":"")+t+"\n"; a.focus(); }
-function addSt(s){
-  const a=document.getElementById("txtSt");
-  const tags=a.value.split(",").map(x=>x.trim()).filter(Boolean);
-  const i=tags.indexOf(s);
-  if(i>=0){ tags.splice(i,1); } else { tags.push(s); }
-  a.value=tags.join(", ");
-}
 function clrLyr(){ document.getElementById("txtLyr").value=""; estDur(); }
 function clrSt(){ document.getElementById("txtSt").value=""; estDur(); }
 function estDur(){
