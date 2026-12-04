@@ -5,6 +5,7 @@
 <title>Suno Local Studio</title>
 <style>
 *{box-sizing:border-box;margin:0;padding:0}
+@keyframes slide{from{transform:translateX(-60%)}to{transform:translateX(230%)}}
 body{background:#09090b;color:#fafafa;font-family:system-ui,sans-serif;height:100vh;display:flex;flex-direction:column;overflow:hidden}
 .ws{display:flex;flex:1;overflow:hidden}
 .rail{width:68px;background:#0c0c0e;border-right:1px solid #1f1f23;display:flex;flex-direction:column;align-items:center;padding:16px 0;gap:16px}
@@ -50,11 +51,11 @@ option{background:#18181b}
     <div class="box"><div class="row"><span>Instrumental</span><input type="checkbox" id="chkInst"></div><div class="row" style="margin-top:4px;color:#22c55e"><span>Smart Producer (Авто-сек + Анти-стык)</span><input type="checkbox" id="chkSmart" checked></div><div class="row" style="margin-top:4px;color:#f97316"><span>🏆 Супер-режим (минус → вокал → склейка)</span><input type="checkbox" id="chkSuper"></div><div class="row" style="margin-top:4px;color:#eab308"><span>🧟 Гибрид (минус от ACE-Step)</span><input type="checkbox" id="chkAce"></div><div style="font-size:10px;color:#71717a;margin-top:4px">💡 С готовым минусом: загрузи WAV через Audio Reference — YuE2 споёт поверх него. Гибрид: нужен запущенный ace-server (:8089), минус сгенерируется сам</div></div>
     <div id="lyrBox" class="box">
       <div class="row"><span>Lyrics</span><button class="chip" onclick="clrLyr()" title="Очистить текст">🗑</button></div>
-      <textarea id="txtLyr" rows="6" placeholder="Текст песни..."></textarea>
+      <textarea id="txtLyr" rows="6" placeholder="Просто текст песни, куплеты разделяй пустой строкой — теги и структуру движок соберёт сам"></textarea>
     </div>
     <div class="box">
       <div class="row"><span>Style of Music</span><button class="chip" onclick="clrSt()" title="Очистить теги">🗑</button></div>
-      <textarea id="txtSt" rows="2" placeholder="russian pop, female vocals, 120 bpm"></textarea>
+      <textarea id="txtSt" rows="2" placeholder="Коротко: поёт девушка, киберпанк-рок — движок сам развернёт полный стиль"></textarea>
     </div>
     <div class="box"><div class="row"><span>Title</span></div><input type="text" id="txtTit" placeholder="Название трека"></div>
     <div class="box"><div class="row"><span>Audio Reference</span><span id="refSt">—</span></div><input type="file" accept="audio/*" onchange="upRef(this)"></div>
@@ -67,7 +68,11 @@ option{background:#18181b}
     <button id="btnCreate" class="cbtn" onclick="createSong()">Create</button>
   </div>
   <div class="mid">
-    <div class="row" style="border-bottom:1px solid #18181b;padding-bottom:8px"><h2>My Workspace</h2><div style="display:flex;gap:6px;align-items:center"><button class="chip" onclick="clearAll()" title="Удалить все треки">🗑 Очистить</button><span id="gTxt">...</span></div></div>
+    <div id="sysBox" style="background:#141417;border:1px solid #27272a;border-radius:12px;padding:10px 14px;display:flex;flex-direction:column;gap:6px">
+      <div class="row"><span>⚡ Железо</span><span id="sysUpd" style="color:#71717a;font-size:10px">—</span></div>
+      <div id="sysRows" style="display:flex;flex-direction:column;gap:5px"></div>
+    </div>
+    <div class="row" style="border-bottom:1px solid #18181b;padding-bottom:8px;margin-top:4px"><h2>My Workspace</h2><div style="display:flex;gap:6px;align-items:center"><button class="chip" onclick="clearAll()" title="Удалить все треки">🗑 Очистить</button><span id="gTxt">...</span></div></div>
     <div id="jList" style="display:flex;flex-direction:column;gap:8px"></div>
     <div id="tList" style="display:flex;flex-direction:column;gap:8px"></div>
   </div>
@@ -188,19 +193,42 @@ async function refresh(){
     allTracks = data.tracks || new Array();
     function jobPct(stage){
     const m=/Кусок (\d+)\/(\d+).*?: (минус|токенизация|вокал|брак)/.exec(stage||"");
-    if(m){const ph={"минус":0.35,"токенизация":0.6,"вокал":0.9,"брак":0.9}[m[3]];return Math.round(((+m[1]-1)+ph)/+m[2]*100);}
+    if(m){const ph={"минус":0.3,"токенизация":0.5,"вокал":0.9,"брак":0.9}[m[3]];return Math.round(((+m[1]-1)+ph)/+m[2]*100);}
     if(/^План/.test(stage||""))return 2;
-    if(/склейк|мастер/i.test(stage||""))return 96;
+    if(/минус от ACE/.test(stage||""))return 6;
+    if(/разбор нот|токенизация минуса/.test(stage||""))return 20;
+    if(/склейк|мастер/i.test(stage||""))return 97;
     return null;
   }
   document.getElementById("jList").innerHTML=(data.active_jobs||new Array()).map(j=>{
     const st=j.stage||"";const err=/^Ошибка/.test(st);const pc=jobPct(st);
-    const bar=pc==null?"":`<div style="height:6px;background:#27272a;border-radius:3px;margin-top:6px;overflow:hidden"><div style="height:100%;width:${pc}%;background:${err?"#ef4444":"linear-gradient(90deg,#f97316,#f59e0b)"};border-radius:3px;transition:width .5s"></div></div>`;
-    return `<div class="job"><div><b>Генерация: ${j.title}</b><div style="font-size:12px;color:#a1a1aa">${j.style}</div><div style="font-size:11px;color:${err?"#ef4444":"#f97316"}">${st}</div>${bar}</div><button class="chip" onclick="cancelJob('${j.id}')">Отмена</button></div>`;}).join("");
+    const cm=/Кусок (\d+)\/(\d+)/.exec(st);
+    const el=j.started?Math.max(0,Math.round(Date.now()/1000-j.started)):null;
+    const eta=(pc!=null&&pc>4&&el)?Math.max(0,Math.round(el*(100-pc)/pc)):null;
+    const fmt=s=>s==null?"":`${Math.floor(s/60)}:${String(s%60).padStart(2,"0")}`;
+    const meta=[cm?`Кусок ${cm[1]} из ${cm[2]}`:null,el!=null?`⏱ ${fmt(el)}`:null,eta!=null?`~ осталось ${fmt(eta)}`:null].filter(Boolean).join(" • ");
+    const bar=pc==null?`<div style="height:6px;background:#27272a;border-radius:3px;margin-top:6px;overflow:hidden"><div style="height:100%;width:40%;background:linear-gradient(90deg,#f97316,#f59e0b);border-radius:3px;animation:slide 1.2s ease-in-out infinite alternate"></div></div>`:`<div style="height:6px;background:#27272a;border-radius:3px;margin-top:6px;overflow:hidden"><div style="height:100%;width:${pc}%;background:${err?"#ef4444":"linear-gradient(90deg,#f97316,#f59e0b)"};border-radius:3px;transition:width .5s"></div></div>`;
+    return `<div class="job"><div style="flex:1;min-width:0"><div style="display:flex;align-items:center;gap:10px"><b>Генерация: ${j.title}</b>${pc!=null?`<span style="font-size:18px;font-weight:900;color:#f97316">${pc}%</span>`:""}</div><div style="font-size:12px;color:#a1a1aa">${j.style}</div><div style="font-size:11px;color:${err?"#ef4444":"#f97316"}">${st}</div>${meta?`<div style="font-size:10px;color:#71717a;margin-top:2px">${meta}</div>`:""}${bar}</div><button class="chip" onclick="cancelJob('${j.id}')">Отмена</button></div>`;}).join("");
     draw();
   } catch(e){}
 }
 refresh(); setInterval(refresh, 3000);
+function sysBar(label,pct,val,color){
+  return `<div style="display:flex;align-items:center;gap:8px;font-size:11px"><span style="width:42px;color:#a1a1aa">${label}</span><div style="flex:1;height:8px;background:#27272a;border-radius:4px;overflow:hidden"><div style="height:100%;width:${pct}%;background:${color};border-radius:4px;transition:width .8s"></div></div><span style="width:92px;text-align:right;color:#d4d4d8">${val}</span></div>`;
+}
+async function sysLoad(){
+  try{
+    const d=await(await fetch("/api/sysload")).json();
+    const rows=[];
+    rows.push(d.cpu==null?sysBar("CPU",0,"n/a","#3f3f46"):sysBar("CPU",d.cpu,d.cpu+"%",d.cpu>85?"#ef4444":"#22c55e"));
+    rows.push(d.ram?sysBar("RAM",d.ram.pct,d.ram.used_gb+"/"+d.ram.total_gb+" ГБ",d.ram.pct>90?"#ef4444":"#f59e0b"):sysBar("RAM",0,"n/a","#3f3f46"));
+    rows.push(d.gpu==null?sysBar("GPU",0,"n/a","#3f3f46"):sysBar("GPU",d.gpu,d.gpu+"%",d.gpu>95?"#f97316":"#22c55e"));
+    rows.push(d.vram?sysBar("VRAM",d.vram.pct,d.vram.used_gb+"/"+d.vram.total_gb+" ГБ",d.vram.pct>90?"#ef4444":"#8b5cf6"):sysBar("VRAM",0,"n/a","#3f3f46"));
+    document.getElementById("sysRows").innerHTML=rows.join("");
+    document.getElementById("sysUpd").innerText=new Date().toLocaleTimeString();
+  }catch(e){}
+}
+sysLoad(); setInterval(sysLoad, 2000);
 </script>
 </body>
 </html>
