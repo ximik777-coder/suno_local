@@ -221,7 +221,25 @@ def de_ess(data, sr, lo=5000.0, hi=9000.0, strength=0.5, max_db=-8.0):
         out[:, ch] = (y / np.maximum(wsum, eps))[pad:pad + len(data[:, ch])]
     return out
 
-def smooth_seams(data, sr):
+def _parse_bpm(style: str = "", abc: str = "") -> float:
+    m = re.search(r"Q:\s*\d+/\d+\s*=\s*(\d+(?:\.\d+)?)", abc or "")
+    if not m:
+        m = re.search(r"(\d+(?:\.\d+)?)\s*bpm", style or "", re.I)
+    try:
+        v = float(m.group(1))
+        if 30.0 <= v <= 300.0:
+            return v
+    except Exception:
+        pass
+    return 120.0
+
+def _snap_beat(pos: int, sr: int, bpm: float, div: int = 2) -> int:
+    step = int(round(60.0 / max(30.0, bpm) / div * sr))
+    if step <= 0:
+        return pos
+    return int(round(pos / step)) * step
+
+def smooth_seams(data, sr, bpm: float = 120.0):
     rms = np.sqrt(np.mean(data**2, axis=1))
     hop = int(0.25 * sr)
     half = int(0.25 * sr)
@@ -237,16 +255,24 @@ def smooth_seams(data, sr):
             if seams and i - seams[-1] < 2 * w:
                 continue
             seams.append(i)
+    snapped = list()
     for i in seams:
+        j = _snap_beat(i, sr, bpm, div=2)
+        if j - w < 0 or j + w > n:
+            continue
+        if snapped and j - snapped[-1] < 2 * w:
+            continue
+        snapped.append(j)
+    for i in snapped:
         if i - w < 0 or i + w > n:
             continue
         seg_prev = data[i - w:i]
         seg_next = data[i:i + w]
         t = np.linspace(0.0, 1.0, w)[:, None]
         data[i:i + w] = seg_next * np.sin(t * np.pi / 2) + seg_prev * np.cos(t * np.pi / 2)
-    return len(seams)
+    return len(snapped)
 
-def postprocess_audio(audio_bytes: bytes, ext: str):
+def postprocess_audio(audio_bytes: bytes, ext: str, bpm: float = 120.0):
     try:
         if audio_bytes[:4] == b"RIFF" and len(audio_bytes) > 44:
             import struct
@@ -258,7 +284,7 @@ def postprocess_audio(audio_bytes: bytes, ext: str):
             audio_bytes = bytes(b)
         data, sr = sf.read(io.BytesIO(audio_bytes), always_2d=True)
         data = trim_parasitic_tail(data, sr)
-        n_seams = smooth_seams(data, sr)
+        n_seams = smooth_seams(data, sr, bpm)
         rms = np.sqrt(np.mean(data**2, axis=1))
         step = int(0.5 * sr)
         scan_interval = int(5.0 * sr)
@@ -668,7 +694,7 @@ def _split_long_sections(sections, style, max_lines=4):
             out.append((f"{tag} {j + 1}/{len(parts)}", "\n".join(p)))
     return out
 
-def glue_chunks(buffers, sr, xf: float = 0.4):
+def glue_chunks(buffers, sr, xf: float = 0.4, bpm: float = 120.0):
     nch = max(b.shape[1] for b in buffers)
     ov = max(1, min(int(xf * sr), min(len(b) for b in buffers)))
     pieces = list()
@@ -676,7 +702,8 @@ def glue_chunks(buffers, sr, xf: float = 0.4):
         if b.shape[1] < nch:
             b = np.concatenate([b, np.repeat(b[:, -1:], nch - b.shape[1], axis=1)], axis=1)
         pieces.append(b.astype(np.float64))
-    fo = [_fade_out_pos(pieces[k], sr, ov) for k in range(len(pieces) - 1)]
+    fo = [_snap_beat(_fade_out_pos(pieces[k], sr, ov), sr, bpm, div=2) for k in range(len(pieces) - 1)]
+    fo = [max(1, min(f, len(pieces[k]) - ov)) for k, f in enumerate(fo)]
     fi = [min(_fade_in_pos(pieces[k + 1], sr, ov), fo[k] - 1) for k in range(len(pieces) - 1)]
     total = max(1, sum(fo[k] - fi[k] for k in range(len(pieces) - 1)) + len(pieces[-1]))
     out = np.zeros((total, nch))
@@ -879,6 +906,10 @@ def _abc_slice(abc, start_s, dur_s):
 
 async def _run_super_job(local_id, title, style, lyrics, body):
     steps = int(body.get("steps", 48))
+    try:
+        seed = int(body.get("seed") or 0)
+    except Exception:
+        seed = 0
     sections = _split_long_sections(_split_sections(lyrics), style)
     ext_codes = (body.get("source_tokens") or "").strip()
     sec_durs = [smart_estimate_duration(text, style, 30.0, floor=25.0, cap=90.0, base=(11.0 if i == 0 else 4.0)) for i, (tag, text) in enumerate(sections)]
@@ -954,6 +985,7 @@ async def _run_super_job(local_id, title, style, lyrics, body):
                     sec_durs = [d * avail / total for d in sec_durs]
                     print(f"[Super] external minus shorter than lyrics plan ({avail:.0f}s < {total:.0f}s): sections scaled x{avail / total:.2f}")
             minus_len_s = len([x for x in ext_codes.split(",") if x.strip()]) / 25.0 if ext_codes else 0.0
+            bpm = _parse_bpm(style, abc_score)
             if abc_score:
                 windows, w_off, w_idx = list(), 0.0, list()
                 for i, d in enumerate(sec_durs):
@@ -975,6 +1007,9 @@ async def _run_super_job(local_id, title, style, lyrics, body):
                     sec_lyr = "\n".join(f"[{sections[j][0]}]\n{sections[j][1]}" for j in w_idx2) + "\n[Fade Out]\n[End]"
                     ACTIVE_JOBS[local_id]["stage"] = f"Кусок {wi + 1}/{len(windows)} ({w_tags}): вокал по нотам"
                     vp = {"style": style, "lyrics": sec_lyr, "abc": frag, "cot": "full", "duration": w_dur + 2.5, "steps": steps, "lm_batch_size": 1, "synth_batch_size": 1, "output_format": "wav32"}
+                    if seed > 0:
+                        vp["seed"] = seed
+                        vp["lm_seed"] = seed
                     voc = await _yue_synth(session, vp)
                     if local_id not in ACTIVE_JOBS:
                         return
@@ -992,8 +1027,8 @@ async def _run_super_job(local_id, title, style, lyrics, body):
                     else:
                         data, sr = _fit_sample_rate(data, sr, sr_ref)
                     data = trim_parasitic_tail(data, sr)
-                    n_seams = smooth_seams(data, sr)
-                    qc.append({"chunk": len(qc) + 1, "tag": w_tags, "seams": n_seams, "ref": True, "retry": retried})
+                    n_seams = smooth_seams(data, sr, bpm)
+                    qc.append({"chunk": len(qc) + 1, "tag": w_tags, "seams": n_seams, "ref": True, "retry": retried, "w_off": w_off, "w_dur": w_dur, "lyr": sec_lyr, "dur": w_dur + 2.5})
                     chunks.append(data.astype(np.float32))
             for i, (tag, text) in enumerate(() if abc_score else sections):
                 if local_id not in ACTIVE_JOBS:
@@ -1036,6 +1071,9 @@ async def _run_super_job(local_id, title, style, lyrics, body):
                 sec_lens.append(src_start + voc_dur + tail_pad)
                 ACTIVE_JOBS[local_id]["stage"] = f"Кусок {i + 1}/{len(sections)} ({tag}): вокал"
                 vp = {"style": style, "lyrics": sec_lyr + "\n[Fade Out]\n[End]", "cot": "full", "duration": voc_dur + tail_pad, "steps": steps, "lm_batch_size": 1, "synth_batch_size": 1, "output_format": "wav32"}
+                if seed > 0:
+                    vp["seed"] = seed
+                    vp["lm_seed"] = seed
                 if codes:
                     if inst is not None:
                         vp.update({"source_tokens": codes, "source_start": 0.0, "source_end": -1.0})
@@ -1075,12 +1113,12 @@ async def _run_super_job(local_id, title, style, lyrics, body):
                 else:
                     data, sr = _fit_sample_rate(data, sr, sr_ref)
                 data = trim_parasitic_tail(data, sr)
-                n_seams = smooth_seams(data, sr)
-                qc.append({"chunk": i + 1, "tag": tag, "seams": n_seams, "ref": bool(codes), "retry": retried})
+                n_seams = smooth_seams(data, sr, bpm)
+                qc.append({"chunk": i + 1, "tag": tag, "seams": n_seams, "ref": bool(codes), "retry": retried, "lyr": vp.get("lyrics", ""), "dur": vp.get("duration", 30.0)})
                 chunks.append(data.astype(np.float32))
             if not chunks:
                 raise RuntimeError("нет кусков")
-            glued = await asyncio.to_thread(glue_chunks, chunks, sr_ref)
+            glued = await asyncio.to_thread(glue_chunks, chunks, sr_ref, 0.4, bpm)
             glued = await asyncio.to_thread(_trim_silence_gaps, glued, sr_ref)
             glued = await asyncio.to_thread(_trim_loop_tail, glued, sr_ref)
             glued = await asyncio.to_thread(_final_fade, glued, sr_ref)
@@ -1096,7 +1134,7 @@ async def _run_super_job(local_id, title, style, lyrics, body):
                 cfname = f"{tid}-chunk{q['chunk']}.wav"
                 with open(os.path.join(OUTPUT_DIR, cfname), "wb") as f:
                     sf.write(f, d, sr_ref, format="WAV", subtype="FLOAT")
-                chunk_files.append({"tag": q["tag"], "url": f"/output/{cfname}"})
+                chunk_files.append({"tag": q["tag"], "url": f"/output/{cfname}", "chunk": q["chunk"]})
             if abc_score:
                 chunk_files.insert(0, {"tag": "\U0001f3bc \u041f\u0430\u0440\u0442\u0438\u0442\u0443\u0440\u0430", "url": f"/output/{local_id}-score.abc"})
             if ace_minus_file:
@@ -1121,6 +1159,7 @@ async def _run_super_job(local_id, title, style, lyrics, body):
                 ]),
                 "semantic_tokens": "",
                 "abc": abc_score,
+                "seed": seed if seed > 0 else "",
                 "qc": qc,
                 "chunks": chunk_files,
             })
@@ -1129,6 +1168,127 @@ async def _run_super_job(local_id, title, style, lyrics, body):
     except Exception as e:
         traceback.print_exc()
         print(f"[Super] {e}")
+        if local_id in ACTIVE_JOBS:
+            ACTIVE_JOBS[local_id]["stage"] = f"Ошибка: {e}"
+            ACTIVE_JOBS[local_id]["failed_at"] = time.time()
+            await asyncio.sleep(10)
+    finally:
+        _dump_job_log(job, local_id)
+        if _CURRENT_JOB and _CURRENT_JOB[-1] == local_id:
+            _CURRENT_JOB.pop()
+        ACTIVE_JOBS.pop(local_id, None)
+
+async def _run_repaint_job(local_id, track_id, chunk_no, seed):
+    job = ACTIVE_JOBS[local_id] = {"id": local_id, "yue_id": "", "title": f"Repaint {chunk_no}", "style": "", "started": time.time()}
+    _CURRENT_JOB.append(local_id)
+    try:
+        tracks = load_tracks()
+        t = next((x for x in tracks if x.get("id") == track_id), None)
+        if not t:
+            raise RuntimeError("track not found")
+        q = next((x for x in (t.get("qc") or []) if x.get("chunk") == chunk_no), None)
+        if not q:
+            raise RuntimeError("chunk not found in track qc")
+        abc = t.get("abc") or ""
+        n_chunks = len([c for c in (t.get("chunks") or []) if c.get("chunk")])
+        job["style"] = t.get("style", "")
+        async with aiohttp.ClientSession() as session:
+            ACTIVE_JOBS[local_id]["stage"] = f"Кусок {chunk_no}/{n_chunks}: вокал (repaint)"
+            if abc and q.get("w_dur"):
+                frag = _abc_slice(abc, float(q.get("w_off") or 0.0), float(q["w_dur"]))
+                if not frag:
+                    raise RuntimeError("пустой фрагмент партитуры")
+                vp = {"style": t.get("style", ""), "lyrics": q.get("lyr") or f"[{q.get('tag', '')}]", "abc": frag, "cot": "full", "duration": float(q.get("dur") or (float(q["w_dur"]) + 2.5)), "steps": 48, "lm_batch_size": 1, "synth_batch_size": 1, "output_format": "wav32"}
+            else:
+                lyr = q.get("lyr") or f"[{q.get('tag', '')}]\n[Fade Out]\n[End]"
+                vp = {"style": t.get("style", ""), "lyrics": lyr, "cot": "full", "duration": float(q.get("dur") or 30.0), "steps": 48, "lm_batch_size": 1, "synth_batch_size": 1, "output_format": "wav32"}
+            if seed and seed > 0:
+                vp["seed"] = seed
+                vp["lm_seed"] = seed
+            voc = await _yue_synth(session, vp)
+            ACTIVE_JOBS[local_id]["stage"] = f"Кусок {chunk_no}/{n_chunks}: склейка (repaint)"
+            data, sr = sf.read(io.BytesIO(voc), always_2d=True)
+            if _chunk_is_dead(data, sr):
+                ACTIVE_JOBS[local_id]["stage"] = f"Кусок {chunk_no}/{n_chunks}: брак, перегенерация"
+                voc = await _yue_synth(session, vp)
+                data, sr = sf.read(io.BytesIO(voc), always_2d=True)
+            data = trim_parasitic_tail(data, sr)
+            bpm = _parse_bpm(t.get("style", ""), abc)
+            smooth_seams(data, sr, bpm)
+            sr_ref = None
+            new_chunk = None
+            buffers = list()
+            ordered = sorted((c for c in (t.get("chunks") or []) if c.get("chunk")), key=lambda c: c["chunk"])
+            for c in ordered:
+                cpath = os.path.join(OUTPUT_DIR, os.path.basename(c["url"]))
+                d, s = sf.read(cpath, always_2d=True)
+                if sr_ref is None:
+                    sr_ref = s
+                if s != sr_ref:
+                    d, s = _fit_sample_rate(d, s, sr_ref)
+                if c["chunk"] == chunk_no:
+                    nd = data
+                    if nd.shape[1] != d.shape[1]:
+                        nd = nd.mean(axis=1, keepdims=True) if nd.shape[1] > 1 else np.repeat(nd, d.shape[1], axis=1)
+                    nd, _ = _fit_sample_rate(nd, sr, sr_ref)
+                    new_chunk = nd.astype(np.float32)
+                    buffers.append(new_chunk)
+                else:
+                    buffers.append(d.astype(np.float32))
+            if not buffers or new_chunk is None:
+                raise RuntimeError("нет кусков для склейки")
+            glued = await asyncio.to_thread(glue_chunks, buffers, sr_ref, 0.4, bpm)
+            glued = await asyncio.to_thread(_trim_silence_gaps, glued, sr_ref)
+            glued = await asyncio.to_thread(_trim_loop_tail, glued, sr_ref)
+            glued = await asyncio.to_thread(_final_fade, glued, sr_ref)
+            glued = await asyncio.to_thread(lambda g: soft_limit(de_ess(g, sr_ref)), glued)
+            buf = io.BytesIO()
+            sf.write(buf, glued, sr_ref, format="WAV", subtype="FLOAT")
+            tid = uuid.uuid4().hex[:10]
+            fname = f"{tid}.wav"
+            with open(os.path.join(OUTPUT_DIR, fname), "wb") as f:
+                f.write(buf.getvalue())
+            cfname = f"{tid}-chunk{chunk_no}.wav"
+            with open(os.path.join(OUTPUT_DIR, cfname), "wb") as f:
+                sf.write(f, new_chunk, sr_ref, format="WAV", subtype="FLOAT")
+            chunk_files = list()
+            for c in (t.get("chunks") or []):
+                if c.get("chunk") == chunk_no:
+                    chunk_files.append({"tag": c.get("tag", ""), "url": f"/output/{cfname}", "chunk": chunk_no})
+                else:
+                    chunk_files.append(dict(c))
+            qc_new = [dict(x) for x in (t.get("qc") or [])]
+            for x in qc_new:
+                if x.get("chunk") == chunk_no:
+                    x["repainted"] = True
+            duration = int(round(sf.info(os.path.join(OUTPUT_DIR, fname)).duration))
+            tracks.insert(0, {
+                "id": tid,
+                "title": f"{t.get('title', '')} (repaint {chunk_no})",
+                "style": t.get("style", ""),
+                "lyrics": t.get("lyrics", ""),
+                "filename": fname,
+                "url": f"/output/{fname}",
+                "format": "WAV",
+                "duration": duration,
+                "created_at": time.strftime("%H:%M"),
+                "liked": False,
+                "cover": t.get("cover") or random.choice([
+                    "linear-gradient(135deg, #f59e0b, #ef4444)",
+                    "linear-gradient(135deg, #8b5cf6, #ec4899)",
+                    "linear-gradient(135deg, #10b981, #f97316)",
+                ]),
+                "semantic_tokens": t.get("semantic_tokens", ""),
+                "abc": t.get("abc", ""),
+                "seed": seed if seed and seed > 0 else t.get("seed", ""),
+                "qc": qc_new,
+                "chunks": chunk_files,
+            })
+            save_tracks(tracks)
+            print(f"[Repaint] done: chunk {chunk_no} of {track_id} -> {tid}")
+    except Exception as e:
+        traceback.print_exc()
+        print(f"[Repaint] {e}")
         if local_id in ACTIVE_JOBS:
             ACTIVE_JOBS[local_id]["stage"] = f"Ошибка: {e}"
             ACTIVE_JOBS[local_id]["failed_at"] = time.time()
@@ -1175,11 +1335,12 @@ async def _run_job(local_id, title, payload):
             "linear-gradient(135deg, #10b981, #3b82f6)",
             "linear-gradient(135deg, #ec4899, #8b5cf6)",
         ]
+        bpm = _parse_bpm(payload.get("style", ""), payload.get("abc", ""))
         for idx, item in enumerate(items):
             tid = uuid.uuid4().hex[:10]
             ext = item["ext"]
             fname = f"{tid}.{ext}"
-            clean_audio, clean_ext = postprocess_audio(item["audio"], ext)
+            clean_audio, clean_ext = postprocess_audio(item["audio"], ext, bpm)
             fname = f"{tid}.{clean_ext}"
             ext = clean_ext
             fpath = os.path.join(OUTPUT_DIR, fname)
@@ -1205,6 +1366,7 @@ async def _run_job(local_id, title, payload):
                 "cover": random.choice(grads),
                 "semantic_tokens": meta.get("semantic_tokens", ""),
                 "abc": meta.get("abc", ""),
+                "seed": payload.get("seed", ""),
             })
         save_tracks(tracks)
     except Exception as e:
@@ -1249,6 +1411,13 @@ async def generate_song(request: Request):
         "synth_batch_size": 1,
         "output_format": body.get("output_format", "wav32"),
     }
+    try:
+        seed = int(body.get("seed") or 0)
+    except Exception:
+        seed = 0
+    if seed > 0:
+        payload["seed"] = seed
+        payload["lm_seed"] = seed
     if (body.get("abc") or "").strip():
         payload["abc"] = body["abc"].strip()
     if body.get("semantic_tokens"):
@@ -1261,6 +1430,51 @@ async def generate_song(request: Request):
     local_id = uuid.uuid4().hex[:8]
     asyncio.create_task(_run_job(local_id, title, payload))
     return {"job_id": local_id}
+
+@app.post("/api/repaint")
+async def repaint_chunk(request: Request):
+    body = await request.json()
+    track_id = (body.get("track_id") or "").strip()
+    try:
+        chunk_no = int(body.get("chunk") or 0)
+    except Exception:
+        chunk_no = 0
+    try:
+        seed = int(body.get("seed") or 0)
+    except Exception:
+        seed = 0
+    if not track_id or chunk_no <= 0:
+        return {"error": "нужны track_id и номер куска"}
+    tracks = load_tracks()
+    t = next((x for x in tracks if x.get("id") == track_id), None)
+    if not t or not any(c.get("chunk") == chunk_no for c in (t.get("chunks") or [])):
+        return {"error": "кусок не найден (repaint доступен для супер-режима)"}
+    local_id = uuid.uuid4().hex[:8]
+    asyncio.create_task(_run_repaint_job(local_id, track_id, chunk_no, seed))
+    return {"job_id": local_id}
+
+@app.post("/api/ai_lyrics")
+async def ai_lyrics(request: Request):
+    body = await request.json()
+    topic = (body.get("topic") or "").strip()
+    style = (body.get("style") or "").strip()
+    if not topic:
+        return {"error": "опиши тему песни"}
+    model = os.environ.get("OLLAMA_MODEL", "llama3.2")
+    prompt = (f"Напиши текст песни на русском языке. Тема: {topic}. Стиль: {style or 'любой'}. "
+              "Структура: [Verse], [Chorus], [Bridge], [Outro]; куплеты по 4 строки, припев цепкий и повторяемый. "
+              "Без пояснений и вступлений — только текст песни с тегами секций в квадратных скобках.")
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.post("http://127.0.0.1:11434/api/generate", json={"model": model, "prompt": prompt, "stream": False}, timeout=aiohttp.ClientTimeout(total=180)) as resp:
+                if resp.status != 200:
+                    return {"error": f"Ollama вернула {resp.status} (модель {model})"}
+                text = ((await resp.json()).get("response") or "").strip()
+        if not text:
+            return {"error": "Ollama вернула пустой текст"}
+        return {"lyrics": text}
+    except Exception:
+        return {"error": f"Ollama не отвечает на localhost:11434. Установи ollama.com и сделай: ollama pull {model}"}
 
 @app.post("/api/cancel/{local_id}")
 async def cancel_job(local_id: str):

@@ -50,7 +50,7 @@ option{background:#18181b}
     </div>
     <div class="box"><div class="row"><span>Instrumental</span><input type="checkbox" id="chkInst"></div><div class="row" style="margin-top:4px;color:#22c55e"><span>Smart Producer (Авто-сек + Анти-стык)</span><input type="checkbox" id="chkSmart" checked></div><div class="row" style="margin-top:4px;color:#f97316"><span>🏆 Супер-режим (минус → вокал → склейка)</span><input type="checkbox" id="chkSuper"></div><div class="row" style="margin-top:4px;color:#eab308"><span>🧟 Гибрид (минус от ACE-Step)</span><input type="checkbox" id="chkAce"></div><div style="font-size:10px;color:#71717a;margin-top:4px">💡 С готовым минусом: загрузи WAV через Audio Reference — YuE2 споёт поверх него. Гибрид: нужен запущенный ace-server (:8089), минус сгенерируется сам. 🎼 MIDI-first: вставь ABC-ноты в «Своя партитура» — минус не нужен, движок споёт по нотам</div></div>
     <div id="lyrBox" class="box">
-      <div class="row"><span>Lyrics</span><button class="chip" onclick="clrLyr()" title="Очистить текст">🗑</button></div>
+      <div class="row"><span>Lyrics</span><button class="chip" onclick="aiLyr()" title="AI-текст через Ollama">AI</button><button class="chip" onclick="clrLyr()" title="Очистить текст">🗑</button></div>
       <textarea id="txtLyr" rows="6" placeholder="Просто текст песни, куплеты разделяй пустой строкой — теги и структуру движок соберёт сам"></textarea>
     </div>
     <div class="box">
@@ -63,11 +63,12 @@ option{background:#18181b}
     </div>
     <div class="box"><div class="row"><span>Title</span></div><input type="text" id="txtTit" placeholder="Название трека"></div>
     <div class="box"><div class="row"><span>Audio Reference</span><span id="refSt">—</span></div><input type="file" accept="audio/*" onchange="upRef(this)"></div>
-    <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px">
+    <div style="display:grid;grid-template-columns:1fr 1fr 1fr 1fr;gap:8px">
       
       <div class="box"><span style="font-size:11px">Версии</span><select id="selBat"><option value="1">1 трек</option><option value="2">2 трека</option></select></div>
       <div class="box"><span style="font-size:11px">Формат</span><select id="selFmt"><option value="wav32" selected>WAV 32-bit (Studio)</option></select></div>
       <div class="box"><span style="font-size:11px">Шаги</span><select id="selStp"><option value="32">32 (Стандарт)</option><option value="48" selected>48 (Студия)</option><option value="64">64 (Ультра)</option></select></div>
+      <div class="box"><span style="font-size:11px">Seed</span><input type="text" id="txtSeed" placeholder="пусто = случайный"></div>
     </div>
     <button id="btnCreate" class="cbtn" onclick="createSong()">Create</button>
   </div>
@@ -99,6 +100,7 @@ option{background:#18181b}
 </div>
 <script>
 let allTracks = new Array(), flt = "all", refCodes = "", extTokens = "";
+let genQueue = [], pumping = false;
 const au = document.getElementById("au");
 function setMode(m){
   document.getElementById("bCust").classList.toggle("active", m==="custom");
@@ -121,34 +123,66 @@ async function upRef(i){
   const d=await r.json(); refCodes=d.codes||"";
   document.getElementById("refSt").innerText = refCodes ? "Готово" : "Ошибка";
 }
-async function createSong(ov=null){
+function buildPayload(ov=null){
+  return ov || {
+    title: document.getElementById("txtTit").value,
+    style: document.getElementById("txtSt").value,
+    lyrics: document.getElementById("txtLyr").value,
+    abc: document.getElementById("txtAbc").value.trim(),
+    seed: document.getElementById("txtSeed").value.trim(),
+    instrumental: document.getElementById("chkInst").checked, auto_duration: document.getElementById("chkSmart").checked,
+    super_mode: document.getElementById("chkSuper").checked,
+    ace_minus: document.getElementById("chkAce").checked,
+    duration: 270,
+    batch_size: document.getElementById("selBat").value,
+    output_format: document.getElementById("selFmt").value,
+    steps: document.getElementById("selStp").value,
+    source_tokens: refCodes,
+    semantic_tokens: extTokens
+  };
+}
+function drawQueue(){
   const btn = document.getElementById("btnCreate");
-  btn.innerText = "Отправка на RTX 3050...";
-  try {
-    const p = ov || {
-      title: document.getElementById("txtTit").value,
-      style: document.getElementById("txtSt").value,
-      lyrics: document.getElementById("txtLyr").value,
-      abc: document.getElementById("txtAbc").value.trim(),
-      instrumental: document.getElementById("chkInst").checked, auto_duration: document.getElementById("chkSmart").checked,
-      super_mode: document.getElementById("chkSuper").checked,
-      ace_minus: document.getElementById("chkAce").checked,
-      duration: 270,
-      batch_size: document.getElementById("selBat").value,
-      output_format: document.getElementById("selFmt").value,
-      steps: document.getElementById("selStp").value,
-      source_tokens: refCodes,
-      semantic_tokens: extTokens
-    };
-    extTokens = "";
-    const resp = await fetch("/api/generate", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(p)});
-    if(!resp.ok) alert("Ошибка сервера: " + await resp.text());
-    await refresh();
-  } catch(e) {
-    alert("Ошибка запроса: " + e);
-  } finally {
-    btn.innerText = "Create";
+  btn.innerText = pumping ? ("Генерирация..." + (genQueue.length ? " (в очереди: " + genQueue.length + ")" : "")) : "Create";
+}
+async function createSong(ov=null){
+  genQueue.push(buildPayload(ov)); extTokens = ""; drawQueue(); pump();
+}
+async function sendGen(p){
+  const resp = await fetch("/api/generate", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(p)});
+  if(!resp.ok){ alert("Ошибка сервера: " + await resp.text()); return; }
+  const j = await resp.json(); const jobId = j.job_id;
+  for(let i = 0; i < 800; i++){
+    await new Promise(r => setTimeout(r, 3000));
+    try{
+      const d = await(await fetch("/api/tracks")).json();
+      if(!((d.active_jobs||[]).some(x => x.id === jobId))) break;
+    }catch(e){}
   }
+}
+async function pump(){
+  if(pumping) return; pumping = true;
+  while(genQueue.length){
+    drawQueue();
+    try{ await sendGen(genQueue.shift()); }catch(e){ alert("Ошибка запроса: " + e); }
+  }
+  pumping = false; drawQueue();
+}
+async function aiLyr(){
+  const topic = prompt("AI-текст (Ollama): опиши тему песни", "");
+  if(!topic) return;
+  const r = await fetch("/api/ai_lyrics", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({topic: topic, style: document.getElementById("txtSt").value})});
+  const d = await r.json();
+  if(d.lyrics){ document.getElementById("txtLyr").value = d.lyrics; }
+  else alert(d.error || "Ollama не ответила");
+}
+async function repaintChunk(e, tid, n, seed){
+  e.stopPropagation();
+  const s = prompt("Seed для перегенерации (пусто = случайный)", seed || "");
+  if(s === null) return;
+  const r = await fetch("/api/repaint", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({track_id: tid, chunk: n, seed: s.trim()})});
+  const d = await r.json();
+  if(d.error) alert(d.error);
 }
 async function cancelJob(id){ await fetch("/api/cancel/"+id, {method:"POST"}); refresh(); }
 async function likeTr(e,id){ e.stopPropagation(); await fetch("/api/tracks/"+id+"/like", {method:"POST"}); refresh(); }
@@ -157,6 +191,7 @@ function reuseTr(e,id){
   e.stopPropagation(); const t=allTracks.find(x=>x.id===id); if(!t) return;
   setMode("custom"); document.getElementById("txtTit").value=t.title;
   document.getElementById("txtSt").value=t.style; document.getElementById("txtLyr").value=t.lyrics;
+  document.getElementById("txtSeed").value=t.seed||"";
   document.getElementById("txtLyr").focus();
 }
 function wavTr(e,id){
@@ -170,7 +205,9 @@ function pickTr(id){
   document.getElementById("iSt").innerText=t.style;
   document.getElementById("iLyr").innerText=t.lyrics||"[Instrumental]";
   const qcEl=document.getElementById("iQc");
-  if(t.qc&&t.qc.length){ qcEl.style.display="block"; qcEl.innerHTML="<b style='color:#f97316'>🏆 QC кусков</b><br>"+t.qc.map(q=>`Кусок ${q.chunk} (${q.tag}): швов ${q.seams}, привязка ${q.ref?"✓":"✗"}`).join("<br>"); } else { qcEl.style.display="none"; }
+  const seedEl=document.getElementById("iSt");
+  seedEl.innerText = t.seed ? (t.style + "\nSeed: " + t.seed) : t.style;
+  if(t.qc&&t.qc.length){ qcEl.style.display="block"; qcEl.innerHTML="\uD83C\uDFBC <b style='color:#f97316'>QC \u043a\u0443\u0441\u043a\u043e\u0432</b><br>" + t.qc.map(q=>{ const canRep=(t.chunks||[]).some(c=>c.chunk===q.chunk); return "\u041a\u0443\u0441\u043e\u043a " + q.chunk + " (" + q.tag + "): \u0448\u0432\u043e\u0432 " + q.seams + ", \u043f\u0440\u0438\u0432\u044f\u0437\u043a\u0430 " + (q.ref?"\u2713":"\u2717") + (q.repainted?" | \u21bb \u043e\u0431\u043d\u043e\u0432\u043b\u0451\u043d":"") + (canRep? ' <button class="chip" onclick="repaintChunk(event,\'' + t.id + '\',' + q.chunk + ',\'' + (t.seed||"") + '\')">repaint</button>' : ""); }).join("<br>"); } else { qcEl.style.display="none"; }
   const abcEl=document.getElementById("iAbc");
   if(t.abc){ abcEl.style.display="block"; abcEl.innerText="🎼 Партитура:\n"+t.abc; } else { abcEl.style.display="none"; }
   document.getElementById("pCov").style.background=t.cover;
@@ -201,8 +238,8 @@ async function refresh(){
     const data = await(await fetch("/api/tracks")).json();
     allTracks = data.tracks || new Array();
     function jobPct(stage){
-    const m=/Кусок (\d+)\/(\d+).*?: (минус|токенизация|вокал|брак)/.exec(stage||"");
-    if(m){const ph={"минус":0.3,"токенизация":0.5,"вокал":0.9,"брак":0.9}[m[3]];return Math.round(((+m[1]-1)+ph)/+m[2]*100);}
+    const m=/Кусок (\d+)\/(\d+).*?: (минус|токенизация|вокал|брак|склейка)/.exec(stage||"");
+    if(m){const ph={"минус":0.3,"токенизация":0.5,"вокал":0.9,"брак":0.9,"склейка":0.97}[m[3]];return Math.round(((+m[1]-1)+ph)/+m[2]*100);}
     if(/^План/.test(stage||""))return 2;
     if(/минус от ACE/.test(stage||""))return 6;
     if(/разбор нот|токенизация минуса/.test(stage||""))return 20;
