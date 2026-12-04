@@ -790,14 +790,36 @@ async def _yue_tokenize_long(session, audio_bytes, part_s=100.0):
     print(f"[Super] long tokenize: {len(codes_parts)} parts, {len([x for x in codes.split(',') if x.strip()])} codes")
     return codes
 
+def _slim_wav(audio_bytes, mono_16k=False):
+    data, sr = sf.read(io.BytesIO(audio_bytes), always_2d=True)
+    if mono_16k:
+        step = max(1, int(round(sr / 16000.0)))
+        data = data[::step]
+        sr = sr // step
+        if data.shape[1] > 1:
+            data = data.mean(axis=1, keepdims=True)
+    elif data.shape[1] > 1:
+        data = data.mean(axis=1, keepdims=True)
+    buf = io.BytesIO()
+    sf.write(buf, data, sr, format="WAV", subtype="PCM_16")
+    return buf.getvalue()
+
 async def _yue_transcribe(session, audio_bytes):
-    form = aiohttp.FormData()
-    form.add_field("audio", audio_bytes, filename="minus.wav", content_type="audio/wav")
-    async with session.post(f"{YUE_BASE}/transcribe", data=form) as resp:
-        if resp.status != 200:
-            raise RuntimeError(f"transcribe failed: {resp.status}")
-        job = await resp.json()
-        job_id = job["id"]
+    for slim in (False, True):
+        payload = _slim_wav(audio_bytes, mono_16k=slim)
+        form = aiohttp.FormData()
+        form.add_field("audio", payload, filename="minus.wav", content_type="audio/wav")
+        async with session.post(f"{YUE_BASE}/transcribe", data=form) as resp:
+            if resp.status == 413:
+                print(f"[Super] transcribe: 413 payload too large ({len(payload) // 1024 // 1024} MB), retrying smaller")
+                continue
+            if resp.status != 200:
+                raise RuntimeError(f"transcribe failed: {resp.status}")
+            job = await resp.json()
+            job_id = job["id"]
+            break
+    else:
+        raise RuntimeError("transcribe failed: 413")
     while True:
         await asyncio.sleep(1.0)
         async with session.get(f"{YUE_BASE}/job?id={job_id}") as st_resp:
