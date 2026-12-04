@@ -1,0 +1,21 @@
+# Дамп лога студии — Супер-режим, трек «Кенни и ледяное сердце»
+# Запуск 1 после мержа #13 (fallback) и #14 (русские теги, лимит 12 секций)
+# Движок: yue2-cpp, YuE2-3B-Q8_0, tokenizer v4 Q8_0, max-seq 12288
+# Стиль: Cyberpunk rock, 128 BPM, husky/smoky female vocals in Russian
+# Текст: 10 секций ([Intro]..[Outro]), английские теги
+
+[Parse warn] skipped non-audio part: ctype=application/octet-stream, 384000 bytes, head='b'\xd5\xb9\xbf\xb8TR\xbf\xd2\xf1\xd2'
+[Super] chunk 1 (Intro): inst=60.0s sec=60.0s voc_dur=59.0s
+[Super] chunk 1 (Intro): codes=1500 voc_dur=59.0s
+[Super] chunk 1: vocal with binding failed (engine job failed); codes=1500, voc_dur=59.0s; retrying without source tokens
+[Parse warn] skipped non-audio part: ctype=application/octet-stream, 384000 bytes, head='b'\xed\x02\x83\xbf\xdd\x0f\xad\xd2\x17\x00\xbf'
+
+## Анализ (предварительный)
+- codes=1500 при inst=60.0s → реальная частота кадров токенайзера РОВНО 25/с (1500/60). Гипотеза «не 25/с» опровергнута.
+- FATAL «nothing left to write after the 1500 frames»: движок израсходовал все 1500 кадров источника и ему не хватило.
+  voc_dur=59.0s давал запас всего 1.0s (60.0 − 59.0) при cap'е inst−1.0 и codes/25−0.5.
+- Вокальный запрос идёт с суффиксом «[Fade Out]
+[End]» — движку, вероятно, нужны дополнительные кадры после конца вокала
+  в пределах секции источника → запас 1s недостаточен.
+- Fallback сработал: кусок перегенерирован без source_tokens, песня не умерла.
+- Следующая итерация: увеличить запас в cap'е до ~2.5s (voc_dur ≤ min(inst, codes/25) − 2.5).
