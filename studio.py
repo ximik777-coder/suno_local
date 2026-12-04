@@ -493,6 +493,50 @@ def _final_fade(data, sr, dur=2.0):
     out[-n:] *= np.linspace(1.0, 0.0, n)[:, None]
     return out
 
+def _trim_silence_gaps(data, sr, win_s=0.1, max_gap=3.0, rel=0.03):
+    if data.ndim == 1:
+        data = data[:, None]
+    mono = data.mean(axis=1)
+    win = max(1, int(win_s * sr))
+    n = len(mono) // win
+    if n < 10:
+        return data
+    env = np.sqrt((mono[:n * win].reshape(n, win) ** 2).mean(axis=1))
+    thr = max(rel * float(np.percentile(env, 95)), 1e-4)
+    quiet = env < thr
+    keep = np.ones(len(data), dtype=bool)
+    i = 0
+    while i < n:
+        if quiet[i]:
+            j = i
+            while j < n and quiet[j]:
+                j += 1
+            run = (j - i) * win
+            if run > max_gap * sr:
+                cut = int(run - max_gap * sr)
+                start = i * win + int(max_gap * sr) // 2
+                keep[start:start + cut] = False
+            i = j
+        else:
+            i += 1
+    if keep.all():
+        return data
+    print(f"[Postprocess] silence gaps compressed: {int((~keep).sum() / sr)}s removed")
+    return data[keep]
+
+def _split_long_sections(sections, style, max_lines=4):
+    out = list()
+    for tag, text in sections:
+        lines = [l for l in text.splitlines() if l.strip()]
+        dur = smart_estimate_duration(f"[{tag}]\n{text}", style, 30.0, floor=25.0, cap=90.0)
+        if len(lines) <= max_lines or dur <= 30.0:
+            out.append((tag, text))
+            continue
+        parts = [lines[i:i + max_lines] for i in range(0, len(lines), max_lines)]
+        for j, p in enumerate(parts):
+            out.append((f"{tag} {j + 1}/{len(parts)}", "\n".join(p)))
+    return out
+
 def glue_chunks(buffers, sr, xf: float = 0.4):
     nch = max(b.shape[1] for b in buffers)
     ov = max(1, min(int(xf * sr), min(len(b) for b in buffers)))
@@ -617,7 +661,7 @@ async def _yue_tokenize_long(session, audio_bytes, part_s=100.0):
 
 async def _run_super_job(local_id, title, style, lyrics, body):
     steps = int(body.get("steps", 48))
-    sections = _split_sections(lyrics)
+    sections = _split_long_sections(_split_sections(lyrics), style)
     ext_codes = (body.get("source_tokens") or "").strip()
     sec_durs = [smart_estimate_duration(f"[{tag}]\n{text}", style, 30.0, floor=25.0, cap=90.0) for tag, text in sections]
     minus_name = None
@@ -667,11 +711,11 @@ async def _run_super_job(local_id, title, style, lyrics, body):
                 if ext_codes:
                     n_all = len([x for x in ext_codes.split(",") if x.strip()])
                     off = sec_lens[-1]
-                    remaining = n_all / 25.0 - off - 2.5
-                    if remaining < 5.0:
+                    avail = n_all / 25.0 - off
+                    if avail < 7.5:
                         print(f"[Super] external minus exhausted at {off:.1f}s, chunk {i + 1}/{len(sections)} skipped")
                         break
-                    voc_dur = max(5.0, min(sec_dur - 2.5, remaining))
+                    voc_dur = max(5.0, min(sec_dur - 2.5, avail - 2.5))
                     codes = ext_codes
                 else:
                     ACTIVE_JOBS[local_id]["stage"] = f"Кусок {i + 1}/{len(sections)} ({tag}): минус"
@@ -691,10 +735,11 @@ async def _run_super_job(local_id, title, style, lyrics, body):
                         n_codes = len([x for x in codes.split(",") if x.strip()])
                         voc_dur = max(10.0, min(voc_dur, n_codes / 25.0 - 2.5))
                         print(f"[Super] chunk {i + 1} ({tag}): codes={n_codes} voc_dur={voc_dur:.1f}s")
-                src_start, src_end = sec_lens[-1], sec_lens[-1] + voc_dur
+                tail_pad = 2.5 if (codes and inst is None) else 0.0
+                src_start, src_end = sec_lens[-1], sec_lens[-1] + voc_dur + tail_pad
                 sec_lens.append(src_end)
                 ACTIVE_JOBS[local_id]["stage"] = f"Кусок {i + 1}/{len(sections)} ({tag}): вокал"
-                vp = {"style": style, "lyrics": sec_lyr + "\n[Fade Out]\n[End]", "cot": "full", "duration": voc_dur, "steps": steps, "lm_batch_size": 1, "synth_batch_size": 1, "output_format": "wav32"}
+                vp = {"style": style, "lyrics": sec_lyr + "\n[Fade Out]\n[End]", "cot": "full", "duration": voc_dur + tail_pad, "steps": steps, "lm_batch_size": 1, "synth_batch_size": 1, "output_format": "wav32"}
                 if codes:
                     if inst is not None:
                         vp.update({"source_tokens": codes, "source_start": 0.0, "source_end": -1.0})
@@ -740,6 +785,7 @@ async def _run_super_job(local_id, title, style, lyrics, body):
             if not chunks:
                 raise RuntimeError("нет кусков")
             glued = await asyncio.to_thread(glue_chunks, chunks, sr_ref)
+            glued = await asyncio.to_thread(_trim_silence_gaps, glued, sr_ref)
             glued = await asyncio.to_thread(_trim_loop_tail, glued, sr_ref)
             glued = await asyncio.to_thread(_final_fade, glued, sr_ref)
             glued = await asyncio.to_thread(lambda g: soft_limit(de_ess(g, sr_ref)), glued)
