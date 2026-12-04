@@ -48,7 +48,7 @@ option{background:#18181b}
       <div><button id="bCust" class="chip" onclick="setMode('custom')">Custom</button> <button id="bSimp" class="chip" onclick="setMode('simple')">Simple</button></div>
       <span style="color:#f97316">YuE2-3B CUDA</span>
     </div>
-    <div class="box"><div class="row"><span>Instrumental</span><input type="checkbox" id="chkInst"></div><div class="row" style="margin-top:4px;color:#22c55e"><span>Smart Producer (Авто-сек + Анти-стык)</span><input type="checkbox" id="chkSmart" checked></div><div class="row" style="margin-top:4px;color:#f97316"><span>🏆 Супер-режим (минус → вокал → склейка)</span><input type="checkbox" id="chkSuper"></div><div class="row" style="margin-top:4px;color:#eab308"><span>🧟 Гибрид (минус от ACE-Step)</span><input type="checkbox" id="chkAce"></div><div style="font-size:10px;color:#71717a;margin-top:4px">💡 С готовым минусом: загрузи WAV через Audio Reference — YuE2 споёт поверх него. Гибрид: нужен запущенный ace-server (:8089), минус сгенерируется сам</div></div>
+    <div class="box"><div class="row"><span>Instrumental</span><input type="checkbox" id="chkInst"></div><div class="row" style="margin-top:4px;color:#22c55e"><span>Smart Producer (Авто-сек + Анти-стык)</span><input type="checkbox" id="chkSmart" checked></div><div class="row" style="margin-top:4px;color:#f97316"><span>🏆 Супер-режим (минус → вокал → склейка)</span><input type="checkbox" id="chkSuper"></div><div class="row" style="margin-top:4px;color:#eab308"><span>🧟 Гибрид (минус от ACE-Step)</span><input type="checkbox" id="chkAce"></div><div style="font-size:10px;color:#71717a;margin-top:4px">💡 С готовым минусом: загрузи WAV через Audio Reference — YuE2 споёт поверх него. Гибрид: нужен запущенный ace-server (:8089), минус сгенерируется сам. 🎼 MIDI-first: вставь ABC-ноты в «Своя партитура» — минус не нужен, движок споёт по нотам</div></div>
     <div id="lyrBox" class="box">
       <div class="row"><span>Lyrics</span><button class="chip" onclick="clrLyr()" title="Очистить текст">🗑</button></div>
       <textarea id="txtLyr" rows="6" placeholder="Просто текст песни, куплеты разделяй пустой строкой — теги и структуру движок соберёт сам"></textarea>
@@ -56,6 +56,10 @@ option{background:#18181b}
     <div class="box">
       <div class="row"><span>Style of Music</span><button class="chip" onclick="clrSt()" title="Очистить теги">🗑</button></div>
       <textarea id="txtSt" rows="2" placeholder="Коротко: поёт девушка, киберпанк-рок — движок сам развернёт полный стиль"></textarea>
+    </div>
+    <div class="box">
+      <div class="row"><span style="color:#eab308">🎼 Своя партитура (ABC) — не обязательно</span><button class="chip" onclick="clrAbc()" title="Очистить партитуру">🗑</button></div>
+      <textarea id="txtAbc" rows="4" placeholder="MIDI-first: вставь ноты в ABC (X:1, M:4/4, Q:1/4=128...) — движок споёт по ним, минус генерировать не нужно. Партитура прошлого прогона лежит в output\...-score.abc"></textarea>
     </div>
     <div class="box"><div class="row"><span>Title</span></div><input type="text" id="txtTit" placeholder="Название трека"></div>
     <div class="box"><div class="row"><span>Audio Reference</span><span id="refSt">—</span></div><input type="file" accept="audio/*" onchange="upRef(this)"></div>
@@ -82,6 +86,7 @@ option{background:#18181b}
     <div id="iSt" style="font-size:12px;color:#a1a1aa">Нажмите на трек в списке</div>
     <div id="iLyr" class="lyr">Текст песни...</div>
     <div id="iQc" class="lyr" style="display:none"></div>
+    <div id="iAbc" class="lyr" style="display:none;white-space:pre-wrap;font-family:monospace;font-size:11px;color:#eab308"></div>
   </div>
 </div>
 <div class="bar">
@@ -102,6 +107,7 @@ function setMode(m){
 }
 function clrLyr(){ document.getElementById("txtLyr").value=""; }
 function clrSt(){ document.getElementById("txtSt").value=""; }
+function clrAbc(){ document.getElementById("txtAbc").value=""; }
 async function clearAll(){
   if(!allTracks.length){ return; }
   if(!confirm("Удалить ВСЕ треки? Файлы удалятся с диска.")) return;
@@ -123,6 +129,7 @@ async function createSong(ov=null){
       title: document.getElementById("txtTit").value,
       style: document.getElementById("txtSt").value,
       lyrics: document.getElementById("txtLyr").value,
+      abc: document.getElementById("txtAbc").value.trim(),
       instrumental: document.getElementById("chkInst").checked, auto_duration: document.getElementById("chkSmart").checked,
       super_mode: document.getElementById("chkSuper").checked,
       ace_minus: document.getElementById("chkAce").checked,
@@ -164,6 +171,8 @@ function pickTr(id){
   document.getElementById("iLyr").innerText=t.lyrics||"[Instrumental]";
   const qcEl=document.getElementById("iQc");
   if(t.qc&&t.qc.length){ qcEl.style.display="block"; qcEl.innerHTML="<b style='color:#f97316'>🏆 QC кусков</b><br>"+t.qc.map(q=>`Кусок ${q.chunk} (${q.tag}): швов ${q.seams}, привязка ${q.ref?"✓":"✗"}`).join("<br>"); } else { qcEl.style.display="none"; }
+  const abcEl=document.getElementById("iAbc");
+  if(t.abc){ abcEl.style.display="block"; abcEl.innerText="🎼 Партитура:\n"+t.abc; } else { abcEl.style.display="none"; }
   document.getElementById("pCov").style.background=t.cover;
   document.getElementById("pTit").innerText=t.title;
   document.getElementById("dlBtn").href=t.url;
