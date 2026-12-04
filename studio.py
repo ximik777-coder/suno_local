@@ -45,14 +45,14 @@ import soundfile as sf
 
 import re
 
-def smart_estimate_duration(lyrics: str, style: str, user_dur: float, floor: float = 60.0, cap: float = 300.0) -> float:
+def smart_estimate_duration(lyrics: str, style: str, user_dur: float, floor: float = 60.0, cap: float = 300.0, base: float = 11.0) -> float:
     if not lyrics or lyrics.strip() == "[Instrumental]":
         return user_dur
     vowels = len(re.findall(r"[аеёиоуыэюяaeiouy]", lyrics.lower()))
     bpm_match = re.search(r"(\d{2,3})\s*bpm", style.lower())
     bpm = int(bpm_match.group(1)) if bpm_match else 92
     tempo_factor = min(1.35, max(0.8, 128.0 / max(65, min(160, bpm))))
-    est = (11.0 + vowels * 0.65) * tempo_factor
+    est = (base + vowels * 0.5) * tempo_factor
     return float(max(floor, min(est, cap)))
 
 def soft_limit(data, threshold=0.92, ceiling=0.99):
@@ -377,7 +377,7 @@ _TAG_RU_EN = {
 }
 
 def _norm_tag(tag: str) -> str:
-    t = tag.strip()
+    t = tag.split(":", 1)[0].strip()
     low = t.lower()
     if low in _TAG_RU_EN:
         return _TAG_RU_EN[low]
@@ -528,7 +528,7 @@ def _split_long_sections(sections, style, max_lines=4):
     out = list()
     for tag, text in sections:
         lines = [l for l in text.splitlines() if l.strip()]
-        dur = smart_estimate_duration(f"[{tag}]\n{text}", style, 30.0, floor=25.0, cap=90.0)
+        dur = smart_estimate_duration(text, style, 30.0, floor=25.0, cap=90.0)
         if len(lines) <= max_lines or dur <= 30.0:
             out.append((tag, text))
             continue
@@ -663,19 +663,24 @@ async def _run_super_job(local_id, title, style, lyrics, body):
     steps = int(body.get("steps", 48))
     sections = _split_long_sections(_split_sections(lyrics), style)
     ext_codes = (body.get("source_tokens") or "").strip()
-    sec_durs = [smart_estimate_duration(f"[{tag}]\n{text}", style, 30.0, floor=25.0, cap=90.0) for tag, text in sections]
+    sec_durs = [smart_estimate_duration(text, style, 30.0, floor=25.0, cap=90.0, base=(11.0 if i == 0 else 4.0)) for i, (tag, text) in enumerate(sections)]
     minus_name = None
     ACTIVE_JOBS[local_id] = {"id": local_id, "yue_id": "", "title": f"{title} 🏆", "style": style, "stage": f"План: {len(sections)} кусков"}
     try:
         async with aiohttp.ClientSession() as session:
             if body.get("ace_minus") and not ext_codes and sections:
-                total_dur = min(sum(sec_durs) + 10.0, 300.0)
+                total_dur = min(sum(sec_durs) + 10.0, 570.0)
                 ace_cap = re.sub(r"[a-z\u0430-\u044f\u0451\-]*\s*vocal[a-z\u0430-\u044f\u0451]*(\s+(in|на)\s+[a-z\u0430-\u044f\u0451]+)?", "", style, flags=re.I)
                 ace_cap = re.sub(r"\s*,\s*", ", ", ace_cap).strip(" ,;")
                 ace_cap = (ace_cap + ", " if ace_cap else "") + "instrumental, no vocals"
                 ACTIVE_JOBS[local_id]["stage"] = f"🧟 Гибрид: минус от ACE-Step ({int(total_dur)}s)"
                 print(f"[Super] ACE hybrid: minus caption='{ace_cap}' dur={total_dur:.0f}s")
-                minus = await _ace_minus(session, ace_cap, total_dur)
+                try:
+                    minus = await _ace_minus(session, ace_cap, total_dur)
+                except RuntimeError as e:
+                    print(f"[Super] ACE minus failed at {total_dur:.0f}s ({e}), retrying with 300s cap")
+                    total_dur = min(total_dur, 300.0)
+                    minus = await _ace_minus(session, ace_cap, total_dur)
                 mdata, msr = sf.read(io.BytesIO(minus), always_2d=True)
                 mdata = trim_parasitic_tail(mdata, msr)
                 mdata = _trim_fade_tail(mdata, msr)
@@ -702,6 +707,7 @@ async def _run_super_job(local_id, title, style, lyrics, body):
                 if total > avail > 0:
                     sec_durs = [d * avail / total for d in sec_durs]
                     print(f"[Super] external minus shorter than lyrics plan ({avail:.0f}s < {total:.0f}s): sections scaled x{avail / total:.2f}")
+            minus_len_s = len([x for x in ext_codes.split(",") if x.strip()]) / 25.0 if ext_codes else 0.0
             for i, (tag, text) in enumerate(sections):
                 if local_id not in ACTIVE_JOBS:
                     return
@@ -736,8 +742,11 @@ async def _run_super_job(local_id, title, style, lyrics, body):
                         voc_dur = max(10.0, min(voc_dur, n_codes / 25.0 - 2.5))
                         print(f"[Super] chunk {i + 1} ({tag}): codes={n_codes} voc_dur={voc_dur:.1f}s")
                 tail_pad = 2.5 if (codes and inst is None) else 0.0
-                src_start, src_end = sec_lens[-1], sec_lens[-1] + voc_dur + tail_pad
-                sec_lens.append(src_end)
+                src_start = sec_lens[-1]
+                src_end = src_start + voc_dur + tail_pad
+                if codes and inst is None:
+                    src_end = min(src_end + 5.0, minus_len_s)
+                sec_lens.append(src_start + voc_dur + tail_pad)
                 ACTIVE_JOBS[local_id]["stage"] = f"Кусок {i + 1}/{len(sections)} ({tag}): вокал"
                 vp = {"style": style, "lyrics": sec_lyr + "\n[Fade Out]\n[End]", "cot": "full", "duration": voc_dur + tail_pad, "steps": steps, "lm_batch_size": 1, "synth_batch_size": 1, "output_format": "wav32"}
                 if codes:
