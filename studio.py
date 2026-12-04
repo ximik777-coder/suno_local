@@ -1,9 +1,14 @@
 import asyncio
+import ctypes
 import email
 import json
 import os
 import random
+import shutil
+import subprocess
+import sys
 import time
+import traceback
 import uuid
 import webbrowser
 import threading
@@ -24,6 +29,47 @@ app = FastAPI(title="Suno Local Studio")
 app.mount("/output", StaticFiles(directory=OUTPUT_DIR), name="output")
 templates = Jinja2Templates(directory="templates")
 ACTIVE_JOBS = {}
+_CURRENT_JOB = list()
+_GLOBAL_LOG = list()
+
+class _Tee:
+    def write(self, s):
+        try:
+            sys.__stdout__.write(s)
+            if _CURRENT_JOB and s.strip():
+                job = ACTIVE_JOBS.get(_CURRENT_JOB[-1])
+                if job is not None:
+                    job.setdefault("log", []).append(s.rstrip("\n"))
+                _GLOBAL_LOG.append(f"[{time.strftime('%H:%M:%S')}] {s.rstrip()}")
+                if len(_GLOBAL_LOG) > 4000:
+                    del _GLOBAL_LOG[:2000]
+        except Exception:
+            pass
+        return len(s)
+
+    def flush(self):
+        try:
+            sys.__stdout__.flush()
+        except Exception:
+            pass
+
+sys.stdout = _Tee()
+
+def _dump_job_log(job, local_id):
+    try:
+        lines = job.get("log") or []
+        path = os.path.join(OUTPUT_DIR, f"log_{local_id}.txt")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(f"Suno Local Studio — журнал задачи {local_id}\n")
+            f.write(f"Название: {job.get('title', '')}\nСтиль: {job.get('style', '')}\n")
+            f.write(f"Записан: {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+            f.write("=" * 60 + "\n")
+            f.write(("\n".join(lines) or "(вывод пуст)") + "\n")
+        with open(os.path.join(OUTPUT_DIR, "studio_log.txt"), "a", encoding="utf-8") as f:
+            f.write(f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')} | задача {local_id} | {job.get('title', '')} =====\n")
+            f.write("\n".join(lines) + "\n")
+    except Exception:
+        pass
 
 def load_tracks():
     if not os.path.exists(DB_FILE):
@@ -361,6 +407,8 @@ async def tokenize_audio(file: UploadFile = File(...)):
                     return {"codes": payload.get("codes", "")}
     return {"codes": ""}
 
+_BAD_SECTION_RE = re.compile(r"instrumental|solo|hook|гитар|инструментал|проигрыш", re.I)
+
 _TAG_RU_EN = {
     "интро": "Intro",
     "куплет": "Verse",
@@ -375,6 +423,36 @@ _TAG_RU_EN = {
     "конец": "End",
     "затухание": "Fade Out",
 }
+
+_STYLE_GENRE = [
+    (r"киберпанк|cyberpunk", "dark cyberpunk industrial rock"),
+    (r"метал|metal", "heavy metal"),
+    (r"панк|punk", "punk rock"),
+    (r"фолк|folk", "folk"),
+    (r"рэп|\bреп\b|rap", "rap-rock"),
+    (r"электрон|синт|electro|synth", "synthwave electronic"),
+    (r"джаз|jazz", "jazz"),
+    (r"баллад|ballad", "cinematic ballad"),
+    (r"поп|pop", "melodic pop"),
+    (r"рок|rock", "rock"),
+]
+_STYLE_VOICE = [
+    (r"девушк|женск|женщин|female|girl", "expressive husky female vocals in Russian"),
+    (r"мужск|мужчин|мужской|male", "warm male vocals in Russian"),
+]
+_STYLE_QUALITY = "tight groove, wide stereo image, crisp studio master, zero background clicks"
+
+def _expand_style(style: str) -> str:
+    s = (style or "").strip()
+    if not s:
+        return f"melodic pop, expressive husky female vocals in Russian, 120 BPM steady pulse, {_STYLE_QUALITY}"
+    if len(s) > 90 or re.search(r"vocals?|вокал", s, re.I):
+        return s
+    low = s.lower()
+    genre = next((repl for pat, repl in _STYLE_GENRE if re.search(pat, low)), "cinematic rock")
+    voice = next((repl for pat, repl in _STYLE_VOICE if re.search(pat, low)), "expressive husky female vocals in Russian")
+    tempo = "128 BPM driving pulse" if re.search(r"киберпанк|cyberpunk|электрон|синт|synth|рок|rock|панк|punk|метал|metal|рэп|rap", low) else "120 BPM steady pulse"
+    return f"{genre}, {voice}, {tempo}, warm mid-range, {_STYLE_QUALITY}"
 
 def _norm_tag(tag: str) -> str:
     t = tag.split(":", 1)[0].strip()
@@ -401,7 +479,7 @@ def _split_sections(lyrics: str, max_secs: int = 12):
     if len(sections) < 2:
         paras = [p.strip() for p in re.split(r"\n\s*\n", lyrics.strip()) if p.strip()]
         if len(paras) > 1:
-            sections = [("Verse", p) for p in paras]
+            sections = _auto_tag_stanzas(paras)
     if len(sections) == 1:
         text = sections[0][1]
         sents = re.split(r"(?<=[.!?…])\s+", text)
@@ -422,7 +500,50 @@ def _split_sections(lyrics: str, max_secs: int = 12):
                 groups.append(" ".join(cur2))
         if len(groups) > 1:
             sections = [("Verse", g) for g in groups]
+    sections = [s for s in sections if not (_BAD_SECTION_RE.search(s[0]) and len(s[1].split()) < 12)]
     return sections[:max_secs]
+
+def _auto_tag_stanzas(paras):
+    def norm_lines(p):
+        return [re.sub(r"[^a-zа-яё0-9 ]", "", ln.strip().lower()) for ln in p.splitlines() if ln.strip()]
+    seqs = [norm_lines(p) for p in paras]
+    chorus_ids = set()
+    for i in range(len(paras)):
+        for j in range(i + 1, len(paras)):
+            n = min(3, len(seqs[i]), len(seqs[j]))
+            if n >= 3 and seqs[i][:n] == seqs[j][:n]:
+                chorus_ids.update((i, j))
+    out, verse_no = list(), 0
+    for i, p in enumerate(paras):
+        lines = [ln for ln in p.splitlines() if ln.strip()]
+        if not lines:
+            continue
+        if len(lines) <= 2 and len(p.split()) <= 8 and _BAD_SECTION_RE.search(p):
+            continue
+        if i in chorus_ids:
+            if i == len(paras) - 1 and len(lines) > 4:
+                def _cpl(a, b):
+                    n = 0
+                    for x, y in zip(a, b):
+                        if x != y:
+                            break
+                        n += 1
+                    return n
+                cp = max((_cpl(seqs[i], seqs[j]) for j in chorus_ids if j != i), default=0)
+                tail = lines[cp:]
+                if cp >= 3 and 0 < len(tail) <= 3:
+                    out.append(("Chorus", "\n".join(lines[:cp])))
+                    out.append(("Outro", "\n".join(tail)))
+                    continue
+            out.append(("Chorus", p))
+        elif i == 0 and len(lines) <= 3:
+            out.append(("Intro", p))
+        elif i == len(paras) - 1 and len(lines) <= 3:
+            out.append(("Outro", p))
+        else:
+            verse_no += 1
+            out.append((f"Verse {verse_no}", p))
+    return out
 
 def _rms_env(data, sr, win_s: float):
     w = max(1, int(win_s * sr))
@@ -731,7 +852,8 @@ async def _run_super_job(local_id, title, style, lyrics, body):
     sec_durs = [smart_estimate_duration(text, style, 30.0, floor=25.0, cap=90.0, base=(11.0 if i == 0 else 4.0)) for i, (tag, text) in enumerate(sections)]
     minus_name = None
     abc_score = ""
-    ACTIVE_JOBS[local_id] = {"id": local_id, "yue_id": "", "title": f"{title} 🏆", "style": style, "stage": f"План: {len(sections)} кусков"}
+    job = ACTIVE_JOBS[local_id] = {"id": local_id, "yue_id": "", "title": f"{title} 🏆", "style": style, "stage": f"План: {len(sections)} кусков", "started": time.time()}
+    _CURRENT_JOB.append(local_id)
     try:
         async with aiohttp.ClientSession() as session:
             if body.get("ace_minus") and not ext_codes and sections:
@@ -959,16 +1081,21 @@ async def _run_super_job(local_id, title, style, lyrics, body):
             save_tracks(tracks)
             print(f"[Super] done: {len(sections)} chunks, qc={qc}")
     except Exception as e:
+        traceback.print_exc()
         print(f"[Super] {e}")
         if local_id in ACTIVE_JOBS:
             ACTIVE_JOBS[local_id]["stage"] = f"Ошибка: {e}"
             ACTIVE_JOBS[local_id]["failed_at"] = time.time()
             await asyncio.sleep(10)
-    else:
+    finally:
+        _dump_job_log(job, local_id)
+        if _CURRENT_JOB and _CURRENT_JOB[-1] == local_id:
+            _CURRENT_JOB.pop()
         ACTIVE_JOBS.pop(local_id, None)
 
 async def _run_job(local_id, title, payload):
-    ACTIVE_JOBS[local_id] = {"id": local_id, "yue_id": "", "title": title, "style": payload.get("style", "")}
+    job = ACTIVE_JOBS[local_id] = {"id": local_id, "yue_id": "", "title": title, "style": payload.get("style", ""), "started": time.time()}
+    _CURRENT_JOB.append(local_id)
     try:
         async with aiohttp.ClientSession() as session:
             async with session.post(f"{YUE_BASE}/synth", json=payload) as resp:
@@ -1035,15 +1162,19 @@ async def _run_job(local_id, title, payload):
             })
         save_tracks(tracks)
     except Exception as e:
+        traceback.print_exc()
         print(f"[Error] {e}")
     finally:
+        _dump_job_log(job, local_id)
+        if _CURRENT_JOB and _CURRENT_JOB[-1] == local_id:
+            _CURRENT_JOB.pop()
         ACTIVE_JOBS.pop(local_id, None)
 
 @app.post("/api/generate")
 async def generate_song(request: Request):
     body = await request.json()
     title = (body.get("title") or "").strip() or "Без названия"
-    style = (body.get("style") or "").strip() or "russian pop, melodic, female vocals"
+    style = _expand_style((body.get("style") or "").strip())
     lyrics = (body.get("lyrics") or "").strip()
     if body.get("instrumental"):
         lyrics = "[Instrumental]"
@@ -1093,6 +1224,91 @@ async def cancel_job(local_id: str):
         except Exception:
             pass
     return {"ok": True}
+
+_CPU_TIMES = {"t": 0.0, "idle": 0, "total": 0}
+_NV_CACHE = {"t": 0.0, "gpu": None, "vram": None}
+
+def _cpu_percent():
+    try:
+        import psutil
+        return float(psutil.cpu_percent())
+    except Exception:
+        pass
+    if os.name != "nt":
+        return None
+    try:
+        idle = ctypes.c_ulonglong()
+        kernel = ctypes.c_ulonglong()
+        user = ctypes.c_ulonglong()
+        if not ctypes.windll.kernel32.GetSystemTimes(ctypes.byref(idle), ctypes.byref(kernel), ctypes.byref(user)):
+            return None
+        idle_v, total_v = idle.value, kernel.value + user.value
+        now = time.time()
+        prev = _CPU_TIMES
+        if prev["total"] and now > prev["t"]:
+            d_total, d_idle = total_v - prev["total"], idle_v - prev["idle"]
+            if d_total > 0:
+                prev.update(t=now, idle=idle_v, total=total_v)
+                return max(0.0, min(100.0, (d_total - d_idle) * 100.0 / d_total))
+        prev.update(t=now, idle=idle_v, total=total_v)
+    except Exception:
+        pass
+    return None
+
+def _ram_info():
+    try:
+        import psutil
+        vm = psutil.virtual_memory()
+        return vm.used, vm.total, vm.percent
+    except Exception:
+        pass
+    if os.name != "nt":
+        return None
+    try:
+        class _MemStat(ctypes.Structure):
+            _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                        ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                        ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                        ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                        ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+        st = _MemStat()
+        st.dwLength = ctypes.sizeof(_MemStat)
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+            used = st.ullTotalPhys - st.ullAvailPhys
+            return used, st.ullTotalPhys, used * 100.0 / st.ullTotalPhys
+    except Exception:
+        pass
+    return None
+
+def _nvidia_info():
+    now = time.time()
+    if _NV_CACHE["t"] and now - _NV_CACHE["t"] < 1.0:
+        return _NV_CACHE["gpu"], _NV_CACHE["vram"]
+    gpu = vram = None
+    exe = shutil.which("nvidia-smi") or (r"C:\\Windows\\System32\\nvidia-smi.exe" if os.name == "nt" else None)
+    if exe and os.path.exists(exe):
+        try:
+            out = subprocess.run([exe, "--query-gpu=utilization.gpu,memory.used,memory.total", "--format=csv,noheader,nounits"],
+                                 capture_output=True, text=True, timeout=2).stdout
+            parts = out.strip().splitlines()[0].split(",")
+            gpu = float(parts[0])
+            vram = (float(parts[1]), float(parts[2]))
+        except Exception:
+            pass
+    _NV_CACHE.update(t=now, gpu=gpu, vram=vram)
+    return gpu, vram
+
+@app.get("/api/sysload")
+async def api_sysload():
+    cpu = _cpu_percent()
+    ram = _ram_info()
+    gpu, vram = _nvidia_info()
+    return {
+        "cpu": round(cpu) if cpu is not None else None,
+        "ram": {"used_gb": round(ram[0] / 2**30, 1), "total_gb": round(ram[1] / 2**30, 1), "pct": round(ram[2])} if ram else None,
+        "gpu": int(gpu) if gpu is not None else None,
+        "vram": {"used_gb": round(vram[0] / 1024, 1), "total_gb": round(vram[1] / 1024, 1), "pct": round(vram[0] * 100.0 / vram[1])} if vram else None,
+    }
 
 def open_browser():
     time.sleep(1.5)
