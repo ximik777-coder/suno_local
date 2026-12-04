@@ -565,11 +565,29 @@ async def _ace_minus(session, caption, duration):
         raise RuntimeError("ace returned no audio")
     return wav_items[0]["audio"]
 
+async def _yue_tokenize_long(session, audio_bytes, part_s=100.0):
+    data, sr = sf.read(io.BytesIO(audio_bytes), always_2d=True)
+    part = int(part_s * sr)
+    codes_parts = list()
+    for off in range(0, len(data) - sr // 2, part):
+        piece = data[off:off + part]
+        buf = io.BytesIO()
+        sf.write(buf, piece, sr, format="WAV", subtype="FLOAT")
+        c = await _yue_tokenize(session, buf.getvalue())
+        if not c:
+            print(f"[Super] long tokenize: part {len(codes_parts) + 1} failed at {off / sr:.0f}s")
+            return ""
+        codes_parts.append(c)
+    codes = ",".join(codes_parts)
+    print(f"[Super] long tokenize: {len(codes_parts)} parts, {len([x for x in codes.split(',') if x.strip()])} codes")
+    return codes
+
 async def _run_super_job(local_id, title, style, lyrics, body):
     steps = int(body.get("steps", 48))
     sections = _split_sections(lyrics)
     ext_codes = (body.get("source_tokens") or "").strip()
     sec_durs = [min(smart_estimate_duration(f"[{tag}]\n{text}", style, 60.0), 90.0) for tag, text in sections]
+    minus_name = None
     ACTIVE_JOBS[local_id] = {"id": local_id, "yue_id": "", "title": f"{title} 🏆", "style": style, "stage": f"План: {len(sections)} кусков"}
     try:
         async with aiohttp.ClientSession() as session:
@@ -591,11 +609,15 @@ async def _run_super_job(local_id, title, style, lyrics, body):
                     m_dur = sf.info(io.BytesIO(minus)).duration
                 except Exception:
                     m_dur = -1.0
-                print(f"[Super] ACE minus ready: {m_dur:.1f}s")
+                minus_name = f"{uuid.uuid4().hex[:10]}-ace-minus.wav"
+                with open(os.path.join(OUTPUT_DIR, minus_name), "wb") as f:
+                    f.write(minus)
+                print(f"[Super] ACE minus ready: {m_dur:.1f}s, saved output/{minus_name}")
                 ACTIVE_JOBS[local_id]["stage"] = "🧟 Гибрид: токенизация минуса"
-                ext_codes = await _yue_tokenize(session, minus)
+                ext_codes = await _yue_tokenize_long(session, minus)
                 if not ext_codes:
                     print("[Super] ACE minus tokenize failed, falling back to YuE2 minus per chunk")
+            ace_minus_file = minus_name if body.get("ace_minus") else None
             chunks, sr_ref, qc, sec_lens = list(), None, list(), [0.0]
             for i, (tag, text) in enumerate(sections):
                 if local_id not in ACTIVE_JOBS:
@@ -691,6 +713,8 @@ async def _run_super_job(local_id, title, style, lyrics, body):
                 with open(os.path.join(OUTPUT_DIR, cfname), "wb") as f:
                     sf.write(f, d, sr_ref, format="WAV", subtype="FLOAT")
                 chunk_files.append({"tag": q["tag"], "url": f"/output/{cfname}"})
+            if ace_minus_file:
+                chunk_files.insert(0, {"tag": "🧟 ACE минус", "url": f"/output/{ace_minus_file}"})
             duration = int(round(sf.info(os.path.join(OUTPUT_DIR, fname)).duration))
             tracks = load_tracks()
             tracks.insert(0, {
