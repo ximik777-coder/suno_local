@@ -538,7 +538,7 @@ async def _run_super_job(local_id, title, style, lyrics, body):
                 if ext_codes:
                     n_all = len([x for x in ext_codes.split(",") if x.strip()])
                     off = sec_lens[-1]
-                    voc_dur = min(sec_dur, max(5.0, n_all / 25.0 - off - 0.5))
+                    voc_dur = min(sec_dur, max(5.0, n_all / 25.0 - off - 2.5))
                     if voc_dur < 5.0:
                         print(f"[Super] external minus exhausted at {off:.1f}s, chunk {i + 1}/{len(sections)} skipped")
                         break
@@ -552,14 +552,14 @@ async def _run_super_job(local_id, title, style, lyrics, body):
                         inst_dur_dbg = sf.info(io.BytesIO(inst)).duration
                     except Exception:
                         inst_dur_dbg = -1.0
-                    cap_inst = inst_dur_dbg - 1.0 if inst_dur_dbg > 0 else sec_dur
+                    cap_inst = inst_dur_dbg - 2.5 if inst_dur_dbg > 0 else sec_dur
                     voc_dur = max(10.0, min(sec_dur, cap_inst))
                     print(f"[Super] chunk {i + 1} ({tag}): inst={inst_dur_dbg:.1f}s sec={sec_dur:.1f}s voc_dur={voc_dur:.1f}s")
                     ACTIVE_JOBS[local_id]["stage"] = f"Кусок {i + 1}/{len(sections)} ({tag}): токенизация"
                     codes = await _yue_tokenize(session, inst)
                     if codes:
                         n_codes = len([x for x in codes.split(",") if x.strip()])
-                        voc_dur = max(10.0, min(voc_dur, n_codes / 25.0 - 0.5))
+                        voc_dur = max(10.0, min(voc_dur, n_codes / 25.0 - 2.5))
                         print(f"[Super] chunk {i + 1} ({tag}): codes={n_codes} voc_dur={voc_dur:.1f}s")
                 src_start, src_end = sec_lens[-1], sec_lens[-1] + voc_dur
                 sec_lens.append(src_end)
