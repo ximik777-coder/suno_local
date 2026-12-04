@@ -47,7 +47,7 @@ option{background:#18181b}
       <div><button id="bCust" class="chip" onclick="setMode('custom')">Custom</button> <button id="bSimp" class="chip" onclick="setMode('simple')">Simple</button></div>
       <span style="color:#f97316">YuE2-3B CUDA</span>
     </div>
-    <div class="box"><div class="row"><span>Instrumental</span><input type="checkbox" id="chkInst"></div><div class="row" style="margin-top:4px;color:#22c55e"><span>Smart Producer (Авто-сек + Анти-стык)</span><input type="checkbox" id="chkSmart" checked></div><div class="row" style="margin-top:4px;color:#f97316"><span>🏆 Супер-режим (минус → вокал → склейка)</span><input type="checkbox" id="chkSuper"></div></div>
+    <div class="box"><div class="row"><span>Instrumental</span><input type="checkbox" id="chkInst"></div><div class="row" style="margin-top:4px;color:#22c55e"><span>Smart Producer (Авто-сек + Анти-стык)</span><input type="checkbox" id="chkSmart" checked></div><div class="row" style="margin-top:4px;color:#f97316"><span>🏆 Супер-режим (минус → вокал → склейка)</span><input type="checkbox" id="chkSuper"></div><div style="font-size:10px;color:#71717a;margin-top:4px">💡 С готовым минусом: загрузи WAV через Audio Reference — YuE2 споёт поверх него</div></div>
     <div id="lyrBox" class="box">
       <div class="row"><span>Lyrics</span><span style="display:flex;gap:5px;align-items:center"><span id="durEst" style="color:#f97316;font-size:11px"></span><button class="chip" onclick="sampleLyr()">Шаблон</button><button class="chip" onclick="clrLyr()" title="Очистить текст">🗑</button></span></div>
       <div class="chips">
@@ -226,7 +226,17 @@ async function refresh(){
     else { d.classList.remove("on"); tx.innerText="Запустите yue-server.exe (8087)"; tx.style.color="#ef4444"; }
     const data = await(await fetch("/api/tracks")).json();
     allTracks = data.tracks || new Array();
-    document.getElementById("jList").innerHTML = (data.active_jobs || new Array()).map(j=>`<div class="job"><div><b>Генерация: ${j.title}</b><div style="font-size:12px;color:#a1a1aa">${j.style}</div><div style="font-size:11px;color:#f97316">${j.stage||""}</div></div><button class="chip" onclick="cancelJob('${j.id}')">Отмена</button></div>`).join("");
+    function jobPct(stage){
+    const m=/Кусок (\d+)\/(\d+).*?: (минус|токенизация|вокал|брак)/.exec(stage||"");
+    if(m){const ph={"минус":0.35,"токенизация":0.6,"вокал":0.9,"брак":0.9}[m[3]];return Math.round(((+m[1]-1)+ph)/+m[2]*100);}
+    if(/^План/.test(stage||""))return 2;
+    if(/склейк|мастер/i.test(stage||""))return 96;
+    return null;
+  }
+  document.getElementById("jList").innerHTML=(data.active_jobs||new Array()).map(j=>{
+    const st=j.stage||"";const err=/^Ошибка/.test(st);const pc=jobPct(st);
+    const bar=pc==null?"":`<div style="height:6px;background:#27272a;border-radius:3px;margin-top:6px;overflow:hidden"><div style="height:100%;width:${pc}%;background:${err?"#ef4444":"linear-gradient(90deg,#f97316,#f59e0b)"};border-radius:3px;transition:width .5s"></div></div>`;
+    return `<div class="job"><div><b>Генерация: ${j.title}</b><div style="font-size:12px;color:#a1a1aa">${j.style}</div><div style="font-size:11px;color:${err?"#ef4444":"#f97316"}">${st}</div>${bar}</div><button class="chip" onclick="cancelJob('${j.id}')">Отмена</button></div>`;}).join("");
     draw();
   } catch(e){}
 }
