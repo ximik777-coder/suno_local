@@ -47,7 +47,7 @@ option{background:#18181b}
       <div><button id="bCust" class="chip" onclick="setMode('custom')">Custom</button> <button id="bSimp" class="chip" onclick="setMode('simple')">Simple</button></div>
       <span style="color:#f97316">YuE2-3B CUDA</span>
     </div>
-    <div class="box"><div class="row"><span>Instrumental</span><input type="checkbox" id="chkInst"></div><div class="row" style="margin-top:4px;color:#22c55e"><span>Smart Producer (Авто-сек + Анти-стык)</span><input type="checkbox" id="chkSmart" checked></div><div class="row" style="margin-top:4px;color:#f97316"><span>🏆 Супер-режим (минус → вокал → склейка)</span><input type="checkbox" id="chkSuper"></div><div style="font-size:10px;color:#71717a;margin-top:4px">💡 С готовым минусом: загрузи WAV через Audio Reference — YuE2 споёт поверх него</div></div>
+    <div class="box"><div class="row"><span>Instrumental</span><input type="checkbox" id="chkInst"></div><div class="row" style="margin-top:4px;color:#22c55e"><span>Smart Producer (Авто-сек + Анти-стык)</span><input type="checkbox" id="chkSmart" checked></div><div class="row" style="margin-top:4px;color:#f97316"><span>🏆 Супер-режим (минус → вокал → склейка)</span><input type="checkbox" id="chkSuper"></div><div class="row" style="margin-top:4px;color:#eab308"><span>🧟 Гибрид (минус от ACE-Step)</span><input type="checkbox" id="chkAce"></div><div style="font-size:10px;color:#71717a;margin-top:4px">💡 С готовым минусом: загрузи WAV через Audio Reference — YuE2 споёт поверх него. Гибрид: нужен запущенный ace-server (:8089), минус сгенерируется сам</div></div>
     <div id="lyrBox" class="box">
       <div class="row"><span>Lyrics</span><button class="chip" onclick="clrLyr()" title="Очистить текст">🗑</button></div>
       <textarea id="txtLyr" rows="6" placeholder="Текст песни..."></textarea>
@@ -120,6 +120,7 @@ async function createSong(ov=null){
       lyrics: document.getElementById("txtLyr").value,
       instrumental: document.getElementById("chkInst").checked, auto_duration: document.getElementById("chkSmart").checked,
       super_mode: document.getElementById("chkSuper").checked,
+      ace_minus: document.getElementById("chkAce").checked,
       duration: 270,
       batch_size: document.getElementById("selBat").value,
       output_format: document.getElementById("selFmt").value,

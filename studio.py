@@ -15,6 +15,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
 YUE_BASE = "http://127.0.0.1:8087"
+ACE_BASE = os.environ.get("ACE_BASE", "http://127.0.0.1:8089")
 OUTPUT_DIR = os.path.abspath("output")
 DB_FILE = os.path.join(OUTPUT_DIR, "tracks.json")
 os.makedirs(OUTPUT_DIR, exist_ok=True)
@@ -105,6 +106,27 @@ def trim_parasitic_tail(data, sr):
         print(f"[Postprocess] trimmed parasitic tail: {loud_len:.1f}s after quiet gap")
         return out
     return data
+
+def _trim_fade_tail(data, sr, keep=0.35, min_tail=1.5):
+    if data.ndim == 1:
+        data = data[:, None]
+    rms = np.sqrt(np.mean(data**2, axis=1))
+    win = int(0.5 * sr)
+    n = len(data)
+    if n < win * 4:
+        return data
+    r = _moving_average(rms, win)
+    peak = float(r.max())
+    if peak <= 1e-6:
+        return data
+    idx = np.where(r >= keep * peak)[0]
+    if not len(idx):
+        return data
+    cut = int(idx[-1]) + 1
+    if cut >= n or n - cut < int(min_tail * sr):
+        return data
+    print(f"[Super] trimmed fade tail before tokenize: {(n - cut) / sr:.1f}s")
+    return data[:cut]
 
 def de_ess(data, sr, lo=5000.0, hi=9000.0, strength=0.5, max_db=-8.0):
     n_fft = 2048
@@ -521,19 +543,65 @@ async def _yue_tokenize(session, audio_bytes) -> str:
         print(f"[Super] tokenize unavailable: {e}")
     return ""
 
+async def _ace_minus(session, caption, duration):
+    payload = {"caption": caption, "lyrics": "[Instrumental]", "duration": round(float(duration), 1), "output_format": "wav16", "lm_batch_size": 1, "synth_batch_size": 1, "seed": -1}
+    async with session.post(f"{ACE_BASE}/synth", json=payload) as resp:
+        if resp.status != 200:
+            raise RuntimeError(f"ace synth failed: {resp.status}")
+        ace_id = (await resp.json())["id"]
+    while True:
+        await asyncio.sleep(1.0)
+        async with session.get(f"{ACE_BASE}/job?id={ace_id}") as st_resp:
+            st = await st_resp.json()
+            if st.get("status") == "done":
+                break
+            if st.get("status") in ("failed", "cancelled"):
+                raise RuntimeError("ace job failed")
+    async with session.get(f"{ACE_BASE}/job?id={ace_id}&result=1") as res_resp:
+        raw = await res_resp.read()
+        items = parse_multipart(raw, res_resp.headers.get("Content-Type", ""))
+    wav_items = [i for i in items if i["ext"] == "wav"]
+    if not wav_items:
+        raise RuntimeError("ace returned no audio")
+    return wav_items[0]["audio"]
+
 async def _run_super_job(local_id, title, style, lyrics, body):
     steps = int(body.get("steps", 48))
     sections = _split_sections(lyrics)
     ext_codes = (body.get("source_tokens") or "").strip()
+    sec_durs = [min(smart_estimate_duration(f"[{tag}]\n{text}", style, 60.0), 90.0) for tag, text in sections]
     ACTIVE_JOBS[local_id] = {"id": local_id, "yue_id": "", "title": f"{title} 🏆", "style": style, "stage": f"План: {len(sections)} кусков"}
     try:
         async with aiohttp.ClientSession() as session:
+            if body.get("ace_minus") and not ext_codes and sections:
+                total_dur = min(sum(sec_durs) + 10.0, 300.0)
+                ace_cap = re.sub(r"[a-z\u0430-\u044f\u0451\-]*\s*vocal[a-z\u0430-\u044f\u0451]*(\s+(in|на)\s+[a-z\u0430-\u044f\u0451]+)?", "", style, flags=re.I)
+                ace_cap = re.sub(r"\s*,\s*", ", ", ace_cap).strip(" ,;")
+                ace_cap = (ace_cap + ", " if ace_cap else "") + "instrumental, no vocals"
+                ACTIVE_JOBS[local_id]["stage"] = f"🧟 Гибрид: минус от ACE-Step ({int(total_dur)}s)"
+                print(f"[Super] ACE hybrid: minus caption='{ace_cap}' dur={total_dur:.0f}s")
+                minus = await _ace_minus(session, ace_cap, total_dur)
+                mdata, msr = sf.read(io.BytesIO(minus), always_2d=True)
+                mdata = trim_parasitic_tail(mdata, msr)
+                mdata = _trim_fade_tail(mdata, msr)
+                mbuf = io.BytesIO()
+                sf.write(mbuf, mdata, msr, format="WAV", subtype="FLOAT")
+                minus = mbuf.getvalue()
+                try:
+                    m_dur = sf.info(io.BytesIO(minus)).duration
+                except Exception:
+                    m_dur = -1.0
+                print(f"[Super] ACE minus ready: {m_dur:.1f}s")
+                ACTIVE_JOBS[local_id]["stage"] = "🧟 Гибрид: токенизация минуса"
+                ext_codes = await _yue_tokenize(session, minus)
+                if not ext_codes:
+                    print("[Super] ACE minus tokenize failed, falling back to YuE2 minus per chunk")
             chunks, sr_ref, qc, sec_lens = list(), None, list(), [0.0]
             for i, (tag, text) in enumerate(sections):
                 if local_id not in ACTIVE_JOBS:
                     return
                 sec_lyr = f"[{tag}]\n{text}"
-                sec_dur = min(smart_estimate_duration(sec_lyr, style, 60.0), 90.0)
+                sec_dur = sec_durs[i]
                 inst, codes = None, ""
                 if ext_codes:
                     n_all = len([x for x in ext_codes.split(",") if x.strip()])
