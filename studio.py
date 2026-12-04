@@ -1094,17 +1094,24 @@ async def _run_super_job(local_id, title, style, lyrics, body):
                     if not codes:
                         raise
                     n_codes_dbg = len([x for x in codes.split(",") if x.strip()])
-                    print(f"[Super] chunk {i + 1}: vocal with binding failed ({e}); codes={n_codes_dbg}, voc_dur={voc_dur:.1f}s; retrying without source tokens")
-                    ACTIVE_JOBS[local_id]["stage"] = f"Кусок {i + 1}/{len(sections)} ({tag}): вокал без привязки"
-                    vp2 = dict(vp)
-                    vp2.pop("source_tokens", None)
-                    vp2.pop("source_start", None)
-                    vp2.pop("source_end", None)
-                    vp2["duration"] = sec_dur
-                    vp2["cot"] = "full"
-                    voc = await _yue_synth(session, vp2)
-                    vp = vp2
-                    codes = ""
+                    print(f"[Super] chunk {i + 1}: vocal with binding failed ({e}); codes={n_codes_dbg}, voc_dur={voc_dur:.1f}s; breather 5s, second chance with binding")
+                    ACTIVE_JOBS[local_id]["stage"] = f"Кусок {i + 1}/{len(sections)} ({tag}): второй шанс привязки"
+                    await asyncio.sleep(5.0)
+                    try:
+                        voc = await _yue_synth(session, vp)
+                        print(f"[Super] chunk {i + 1}: binding OK on second chance")
+                    except RuntimeError as e2:
+                        print(f"[Super] chunk {i + 1}: binding failed again ({e2}); retrying without source tokens")
+                        ACTIVE_JOBS[local_id]["stage"] = f"Кусок {i + 1}/{len(sections)} ({tag}): вокал без привязки"
+                        vp2 = dict(vp)
+                        vp2.pop("source_tokens", None)
+                        vp2.pop("source_start", None)
+                        vp2.pop("source_end", None)
+                        vp2["duration"] = sec_dur
+                        vp2["cot"] = "full"
+                        voc = await _yue_synth(session, vp2)
+                        vp = vp2
+                        codes = ""
                 if local_id not in ACTIVE_JOBS:
                     return
                 data, sr = sf.read(io.BytesIO(voc), always_2d=True)
