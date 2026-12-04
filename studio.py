@@ -107,6 +107,27 @@ def trim_parasitic_tail(data, sr):
         return out
     return data
 
+def _trim_fade_tail(data, sr, keep=0.35, min_tail=1.5):
+    if data.ndim == 1:
+        data = data[:, None]
+    rms = np.sqrt(np.mean(data**2, axis=1))
+    win = int(0.5 * sr)
+    n = len(data)
+    if n < win * 4:
+        return data
+    r = _moving_average(rms, win)
+    peak = float(r.max())
+    if peak <= 1e-6:
+        return data
+    idx = np.where(r >= keep * peak)[0]
+    if not len(idx):
+        return data
+    cut = int(idx[-1]) + 1
+    if cut >= n or n - cut < int(min_tail * sr):
+        return data
+    print(f"[Super] trimmed fade tail before tokenize: {(n - cut) / sr:.1f}s")
+    return data[:cut]
+
 def de_ess(data, sr, lo=5000.0, hi=9000.0, strength=0.5, max_db=-8.0):
     n_fft = 2048
     hop = n_fft // 2
@@ -560,6 +581,12 @@ async def _run_super_job(local_id, title, style, lyrics, body):
                 ACTIVE_JOBS[local_id]["stage"] = f"🧟 Гибрид: минус от ACE-Step ({int(total_dur)}s)"
                 print(f"[Super] ACE hybrid: minus caption='{ace_cap}' dur={total_dur:.0f}s")
                 minus = await _ace_minus(session, ace_cap, total_dur)
+                mdata, msr = sf.read(io.BytesIO(minus), always_2d=True)
+                mdata = trim_parasitic_tail(mdata, msr)
+                mdata = _trim_fade_tail(mdata, msr)
+                mbuf = io.BytesIO()
+                sf.write(mbuf, mdata, msr, format="WAV", subtype="FLOAT")
+                minus = mbuf.getvalue()
                 try:
                     m_dur = sf.info(io.BytesIO(minus)).duration
                 except Exception:
