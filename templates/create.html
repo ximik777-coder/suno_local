@@ -49,14 +49,7 @@ option{background:#18181b}
     </div>
     <div class="box"><div class="row"><span>Instrumental</span><input type="checkbox" id="chkInst"></div><div class="row" style="margin-top:4px;color:#22c55e"><span>Smart Producer (Авто-сек + Анти-стык)</span><input type="checkbox" id="chkSmart" checked></div><div class="row" style="margin-top:4px;color:#f97316"><span>🏆 Супер-режим (минус → вокал → склейка)</span><input type="checkbox" id="chkSuper"></div><div style="font-size:10px;color:#71717a;margin-top:4px">💡 С готовым минусом: загрузи WAV через Audio Reference — YuE2 споёт поверх него</div></div>
     <div id="lyrBox" class="box">
-      <div class="row"><span>Lyrics</span><span style="display:flex;gap:5px;align-items:center"><span id="durEst" style="color:#f97316;font-size:11px"></span><button class="chip" onclick="sampleLyr()">Шаблон</button><button class="chip" onclick="clrLyr()" title="Очистить текст">🗑</button></span></div>
-      <div class="chips">
-        <button class="chip" onclick="addTag('[Intro]')">[Intro]</button>
-        <button class="chip" onclick="addTag('[Verse]')">[Verse]</button>
-        <button class="chip" onclick="addTag('[Chorus]')">[Chorus]</button>
-        <button class="chip" onclick="addTag('[Bridge]')">[Bridge]</button>
-        <button class="chip" onclick="addTag('[Outro]')">[Outro]</button>
-      </div>
+      <div class="row"><span>Lyrics</span><button class="chip" onclick="clrLyr()" title="Очистить текст">🗑</button></div>
       <textarea id="txtLyr" rows="6" placeholder="Текст песни..."></textarea>
     </div>
     <div class="box">
@@ -97,32 +90,18 @@ option{background:#18181b}
 <script>
 let allTracks = new Array(), flt = "all", refCodes = "", extTokens = "";
 const au = document.getElementById("au");
-["txtLyr","txtSt"].forEach(id=>document.getElementById(id).addEventListener("input",estDur));
 function setMode(m){
   document.getElementById("bCust").classList.toggle("active", m==="custom");
   document.getElementById("bSimp").classList.toggle("active", m==="simple");
   document.getElementById("lyrBox").style.display = m==="simple" ? "none" : "flex";
 }
-function addTag(t){ const a=document.getElementById("txtLyr"); a.value += (a.value?"\n\n":"")+t+"\n"; a.focus(); }
-function clrLyr(){ document.getElementById("txtLyr").value=""; estDur(); }
-function clrSt(){ document.getElementById("txtSt").value=""; estDur(); }
-function estDur(){
-  const l=document.getElementById("txtLyr").value, s=document.getElementById("txtSt").value, el=document.getElementById("durEst");
-  if(!l.trim()){ el.innerText=""; return; }
-  const v=(l.toLowerCase().match(/[аеёиоуыэюяaeiouy]/g)||[]).length;
-  const sec=(l.match(/\[.*?\]/g)||[]).length;
-  const bm=s.toLowerCase().match(/(\d{2,3})\s*bpm/);
-  const bpm=bm?parseInt(bm[1]):92;
-  let est=(v*0.42+sec*13.5)*(92/Math.max(65,Math.min(160,bpm)))+28;
-  est=Math.max(60,Math.min(300,Math.round(est/5)*5));
-  el.innerText="~"+Math.floor(est/60)+":"+String(Math.round(est%60)).padStart(2,"0");
-}
+function clrLyr(){ document.getElementById("txtLyr").value=""; }
+function clrSt(){ document.getElementById("txtSt").value=""; }
 async function clearAll(){
   if(!allTracks.length){ return; }
   if(!confirm("Удалить ВСЕ треки? Файлы удалятся с диска.")) return;
   await fetch("/api/tracks",{method:"DELETE"}); refresh();
 }
-function sampleLyr(){ document.getElementById("txtLyr").value="[Verse]\nНеоновый свет на мокром асфальте\nЯ слышу твой голос сквозь шум проводов\n[Chorus]\nДержи этот ритм, не отпускай\nНочь зажигает огни до утра"; }
 async function upRef(i){
   if(!i.files || !i.files.length) return;
   document.getElementById("refSt").innerText="Загрузка...";
