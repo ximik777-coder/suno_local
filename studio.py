@@ -659,12 +659,78 @@ async def _yue_tokenize_long(session, audio_bytes, part_s=100.0):
     print(f"[Super] long tokenize: {len(codes_parts)} parts, {len([x for x in codes.split(',') if x.strip()])} codes")
     return codes
 
+async def _yue_transcribe(session, audio_bytes):
+    form = aiohttp.FormData()
+    form.add_field("audio", audio_bytes, filename="minus.wav", content_type="audio/wav")
+    async with session.post(f"{YUE_BASE}/transcribe", data=form) as resp:
+        if resp.status != 200:
+            raise RuntimeError(f"transcribe failed: {resp.status}")
+        job = await resp.json()
+        job_id = job["id"]
+    while True:
+        await asyncio.sleep(1.0)
+        async with session.get(f"{YUE_BASE}/job?id={job_id}") as st_resp:
+            st = await st_resp.json()
+            if st.get("status") == "done":
+                break
+            if st.get("status") in ("failed", "cancelled"):
+                raise RuntimeError("transcribe job failed")
+    async with session.get(f"{YUE_BASE}/job?id={job_id}&result=1") as res_resp:
+        raw = await res_resp.read()
+        ctype = res_resp.headers.get("Content-Type", "")
+        msg = email.message_from_bytes(b"Content-Type: " + ctype.encode("utf-8") + b"\r\n\r\n" + raw)
+        for part in msg.walk():
+            if part.get_content_type() == "application/json":
+                payload = json.loads(part.get_payload(decode=True).decode("utf-8"))
+                return (payload.get("abc") or "").strip()
+    return ""
+
+def _abc_slice(abc, start_s, dur_s):
+    lines = abc.splitlines()
+    header, body = list(), list()
+    for ln in lines:
+        if not body and len(ln) >= 2 and ln[0].isalpha() and ln[1] == ":":
+            header.append(ln)
+        else:
+            body.append(ln)
+    qpm, beats = 120.0, 4.0
+    for ln in header:
+        m = re.match(r"Q:\s*\d+/\d+\s*=\s*(\d+(?:\.\d+)?)", ln)
+        if m:
+            qpm = float(m.group(1))
+        else:
+            m = re.match(r"Q:\s*(\d+(?:\.\d+)?)", ln)
+            if m:
+                qpm = float(m.group(1))
+        m = re.match(r"M:\s*(\d+)\s*/\s*\d+", ln)
+        if m:
+            beats = max(2.0, float(m.group(1)))
+    sec_per_bar = beats * 60.0 / max(30.0, qpm)
+    out, t, started = list(), 0.0, False
+    for ln in body:
+        if "|" not in ln:
+            if started:
+                out.append(ln)
+            continue
+        line_dur = max(1.0, ln.count("|") * sec_per_bar)
+        if not started and t + line_dur > start_s:
+            started = True
+        if started:
+            out.append(ln)
+        t += line_dur
+        if started and t >= start_s + dur_s:
+            break
+    if not out:
+        return ""
+    return "\n".join(header + out) + "\n"
+
 async def _run_super_job(local_id, title, style, lyrics, body):
     steps = int(body.get("steps", 48))
     sections = _split_long_sections(_split_sections(lyrics), style)
     ext_codes = (body.get("source_tokens") or "").strip()
     sec_durs = [smart_estimate_duration(text, style, 30.0, floor=25.0, cap=90.0, base=(11.0 if i == 0 else 4.0)) for i, (tag, text) in enumerate(sections)]
     minus_name = None
+    abc_score = ""
     ACTIVE_JOBS[local_id] = {"id": local_id, "yue_id": "", "title": f"{title} 🏆", "style": style, "stage": f"План: {len(sections)} кусков"}
     try:
         async with aiohttp.ClientSession() as session:
@@ -695,20 +761,75 @@ async def _run_super_job(local_id, title, style, lyrics, body):
                 with open(os.path.join(OUTPUT_DIR, minus_name), "wb") as f:
                     f.write(minus)
                 print(f"[Super] ACE minus ready: {m_dur:.1f}s, saved output/{minus_name}")
-                ACTIVE_JOBS[local_id]["stage"] = "🧟 Гибрид: токенизация минуса"
-                ext_codes = await _yue_tokenize_long(session, minus)
-                if not ext_codes:
-                    print("[Super] ACE minus tokenize failed, falling back to YuE2 minus per chunk")
+                ACTIVE_JOBS[local_id]["stage"] = "🧟 Гибрид: разбор нот минуса (SheetSage2)"
+                try:
+                    abc_score = await _yue_transcribe(session, minus)
+                except Exception as e:
+                    print(f"[Super] transcribe failed ({e}); falling back to token binding")
+                if abc_score:
+                    print(f"[Super] cover mode: score ready, {len(abc_score.splitlines())} lines")
+                else:
+                    ACTIVE_JOBS[local_id]["stage"] = "🧟 Гибрид: токенизация минуса"
+                    ext_codes = await _yue_tokenize_long(session, minus)
+                    if not ext_codes:
+                        print("[Super] ACE minus tokenize failed, falling back to YuE2 minus per chunk")
             ace_minus_file = minus_name if body.get("ace_minus") else None
             chunks, sr_ref, qc, sec_lens = list(), None, list(), [0.0]
-            if ext_codes:
+            if abc_score:
+                avail = max(0.0, m_dur - 5.0) if m_dur > 0 else 0.0
+                total = sum(sec_durs)
+                if total > avail > 0:
+                    sec_durs = [d * avail / total for d in sec_durs]
+                    print(f"[Super] external minus shorter than lyrics plan ({avail:.0f}s < {total:.0f}s): sections scaled x{avail / total:.2f}")
+            elif ext_codes:
                 avail = len([x for x in ext_codes.split(",") if x.strip()]) / 25.0 - 5.0
                 total = sum(sec_durs)
                 if total > avail > 0:
                     sec_durs = [d * avail / total for d in sec_durs]
                     print(f"[Super] external minus shorter than lyrics plan ({avail:.0f}s < {total:.0f}s): sections scaled x{avail / total:.2f}")
             minus_len_s = len([x for x in ext_codes.split(",") if x.strip()]) / 25.0 if ext_codes else 0.0
-            for i, (tag, text) in enumerate(sections):
+            if abc_score:
+                windows, w_off, w_idx = list(), 0.0, list()
+                for i, d in enumerate(sec_durs):
+                    if w_idx and sum(sec_durs[j] for j in w_idx) + d > 150.0:
+                        windows.append((w_off, sum(sec_durs[j] for j in w_idx), w_idx))
+                        w_off += sum(sec_durs[j] for j in w_idx)
+                        w_idx = list()
+                    w_idx.append(i)
+                if w_idx:
+                    windows.append((w_off, sum(sec_durs[j] for j in w_idx), w_idx))
+                for wi, (w_off, w_dur, w_idx2) in enumerate(windows):
+                    if local_id not in ACTIVE_JOBS:
+                        return
+                    frag = _abc_slice(abc_score, w_off, w_dur)
+                    if not frag:
+                        print(f"[Super] cover window {wi + 1}: empty abc fragment, skipped")
+                        continue
+                    w_tags = " + ".join(sections[j][0] for j in w_idx2)
+                    sec_lyr = "\n".join(f"[{sections[j][0]}]\n{sections[j][1]}" for j in w_idx2) + "\n[Fade Out]\n[End]"
+                    ACTIVE_JOBS[local_id]["stage"] = f"Кусок {wi + 1}/{len(windows)} ({w_tags}): вокал по нотам"
+                    vp = {"style": style, "lyrics": sec_lyr, "abc": frag, "cot": "full", "duration": w_dur + 2.5, "steps": steps, "lm_batch_size": 1, "synth_batch_size": 1, "output_format": "wav32"}
+                    voc = await _yue_synth(session, vp)
+                    if local_id not in ACTIVE_JOBS:
+                        return
+                    data, sr = sf.read(io.BytesIO(voc), always_2d=True)
+                    retried = False
+                    if _chunk_is_dead(data, sr):
+                        ACTIVE_JOBS[local_id]["stage"] = f"Кусок {wi + 1}/{len(windows)} ({w_tags}): брак, перегенерация"
+                        voc = await _yue_synth(session, vp)
+                        if local_id not in ACTIVE_JOBS:
+                            return
+                        data, sr = sf.read(io.BytesIO(voc), always_2d=True)
+                        retried = True
+                    if sr_ref is None:
+                        sr_ref = sr
+                    else:
+                        data, sr = _fit_sample_rate(data, sr, sr_ref)
+                    data = trim_parasitic_tail(data, sr)
+                    n_seams = smooth_seams(data, sr)
+                    qc.append({"chunk": len(qc) + 1, "tag": w_tags, "seams": n_seams, "ref": True, "retry": retried})
+                    chunks.append(data.astype(np.float32))
+            for i, (tag, text) in enumerate(() if abc_score else sections):
                 if local_id not in ACTIVE_JOBS:
                     return
                 sec_lyr = f"[{tag}]\n{text}"
