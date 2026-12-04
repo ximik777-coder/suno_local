@@ -619,6 +619,12 @@ async def _run_super_job(local_id, title, style, lyrics, body):
                     print("[Super] ACE minus tokenize failed, falling back to YuE2 minus per chunk")
             ace_minus_file = minus_name if body.get("ace_minus") else None
             chunks, sr_ref, qc, sec_lens = list(), None, list(), [0.0]
+            if ext_codes:
+                avail = len([x for x in ext_codes.split(",") if x.strip()]) / 25.0 - 5.0
+                total = sum(sec_durs)
+                if total > avail > 0:
+                    sec_durs = [d * avail / total for d in sec_durs]
+                    print(f"[Super] external minus shorter than lyrics plan ({avail:.0f}s < {total:.0f}s): sections scaled x{avail / total:.2f}")
             for i, (tag, text) in enumerate(sections):
                 if local_id not in ACTIVE_JOBS:
                     return
@@ -628,10 +634,11 @@ async def _run_super_job(local_id, title, style, lyrics, body):
                 if ext_codes:
                     n_all = len([x for x in ext_codes.split(",") if x.strip()])
                     off = sec_lens[-1]
-                    voc_dur = min(sec_dur, max(5.0, n_all / 25.0 - off - 2.5))
-                    if voc_dur < 5.0:
+                    remaining = n_all / 25.0 - off - 2.5
+                    if remaining < 5.0:
                         print(f"[Super] external minus exhausted at {off:.1f}s, chunk {i + 1}/{len(sections)} skipped")
                         break
+                    voc_dur = max(5.0, min(sec_dur - 2.5, remaining))
                     codes = ext_codes
                 else:
                     ACTIVE_JOBS[local_id]["stage"] = f"Кусок {i + 1}/{len(sections)} ({tag}): минус"
