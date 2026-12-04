@@ -456,7 +456,7 @@ def _expand_style(style: str) -> str:
     s = (style or "").strip()
     if not s:
         return f"melodic pop, expressive husky female vocals in Russian, 120 BPM steady pulse, {_STYLE_QUALITY}"
-    if len(s) > 90 or re.search(r"vocals?|вокал", s, re.I):
+    if len(s) > 120 or (re.search(r"\d+\s*bpm", s, re.I) and re.search(r"vocals?|вокал", s, re.I)):
         return s
     low = s.lower()
     genre = next((repl for pat, repl in _STYLE_GENRE if re.search(pat, low)), "cinematic rock")
@@ -945,7 +945,7 @@ async def _run_super_job(local_id, title, style, lyrics, body):
             if abc_score:
                 windows, w_off, w_idx = list(), 0.0, list()
                 for i, d in enumerate(sec_durs):
-                    if w_idx and sum(sec_durs[j] for j in w_idx) + d > 150.0:
+                    if w_idx and (sum(sec_durs[j] for j in w_idx) + d > 100.0 or len(w_idx) >= 3):
                         windows.append((w_off, sum(sec_durs[j] for j in w_idx), w_idx))
                         w_off += sum(sec_durs[j] for j in w_idx)
                         w_idx = list()
