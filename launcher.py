@@ -34,6 +34,10 @@ STOP_GRACE_S = 8.0
 YUE_EXE = os.path.join(BASE, "engine_win", "yue-server.exe")
 ACE_EXE = os.path.join(BASE, "acestep", "ace-server.exe")
 
+# CUDA runtime DLLs the engine needs next to yue-server.exe. The engine zip
+# does NOT ship them (STATUS_DLL_NOT_FOUND 0xC0000135 without any message).
+CUDA_DLLS = ["cudart64_12.dll", "cublas64_12.dll", "cublasLt64_12.dll"]
+
 YUE_MODELS = [
     "models/YuE2-3B-Q8_0.gguf",
     "models/YuE2-Vae-F32.gguf",
@@ -88,19 +92,76 @@ def port_listening(port, host="127.0.0.1"):
         s.close()
 
 
-def wait_health(port, path, proc=None, wait_s=STUDIO_WAIT_S, name=""):
-    """Poll http://127.0.0.1:{port}{path} until 200, deadline, or proc death."""
+def wait_health(port, path, proc=None, wait_s=STUDIO_WAIT_S, name="", hint=""):
+    """Poll http://127.0.0.1:{port}{path} until 200, deadline, or proc death.
+
+    Prints a heartbeat every 10s so the user can see the launcher is alive
+    (first model load can take a few minutes of silence).
+    """
     url = f"http://127.0.0.1:{port}{path}"
     deadline = time.monotonic() + wait_s
+    t0 = time.monotonic()
+    last_beat = t0
+    if hint:
+        print(f"  [..] {name}: {hint}")
     while time.monotonic() < deadline:
         if proc is not None and proc.poll() is not None:
             print(f"  [!!] {name}: process exited with code {proc.returncode}")
             return False
         if _http_ok(url):
             return True
+        now = time.monotonic()
+        if now - last_beat >= 10.0:
+            last_beat = now
+            print(f"  [..] {name}: waiting for health on port {port}... ({int(now - t0)}s)")
         time.sleep(1.0)
     print(f"  [!!] {name}: no response from {url} after {int(wait_s)}s")
     return False
+
+
+def _cuda_dlls_missing():
+    """Return list of missing CUDA runtime DLLs next to the engine exe."""
+    if os.name != "nt":
+        return list()
+    d = os.path.dirname(YUE_EXE)
+    if not os.path.isdir(d):
+        return list()
+    return [dll for dll in CUDA_DLLS if not os.path.exists(os.path.join(d, dll))]
+
+
+def _free_port(port):
+    """Kill stale processes still listening on the port (zombie engines).
+
+    Windows: netstat -ano -> taskkill. POSIX: pids from lsof/fuser -> SIGKILL.
+    """
+    pids = set()
+    try:
+        if os.name == "nt":
+            out = subprocess.run(["netstat", "-ano", "-p", "tcp"],
+                                 capture_output=True, text=True, timeout=10).stdout
+            for line in out.splitlines():
+                parts = line.split()
+                if len(parts) >= 5 and parts[3].upper() == "LISTENING" \
+                        and parts[1].endswith(f":{port}"):
+                    pids.add(parts[4])
+        else:
+            out = subprocess.run(["lsof", "-t", "-i", f"tcp:{port}"],
+                                 capture_output=True, text=True, timeout=10).stdout
+            pids = {p.strip() for p in out.split() if p.strip().isdigit()}
+    except Exception:
+        pass
+    for pid in pids:
+        print(f"  [..] freeing port {port}: killing stale pid {pid}")
+        try:
+            if os.name == "nt":
+                subprocess.run(["taskkill", "/F", "/PID", pid],
+                               capture_output=True, timeout=10)
+            else:
+                os.kill(int(pid), signal.SIGKILL)
+        except Exception:
+            pass
+    if pids:
+        time.sleep(1.0)
 
 
 def _gpu_info():
@@ -145,6 +206,16 @@ def environment_check(specs):
             rows.append(("--", f"{spc['name']} exe", f"not found: {exe} (optional)"))
         else:
             rows.append(("OK", f"{spc['name']} exe", str(exe)))
+            if spc.get("required") and spc["port"] == 8087:
+                missing = _cuda_dlls_missing()
+                if missing:
+                    rows.append(("!!", "CUDA DLLs",
+                                 f"missing in engine_win: {', '.join(missing)} "
+                                 "(engine would die with 0xC0000135 - get them from "
+                                 "NVIDIA redistrib 12.9.1: cudart + cublas, copy to engine_win)"))
+                    ok = False
+                else:
+                    rows.append(("OK", "CUDA DLLs", "cudart/cublas present in engine_win"))
         for rel in spc.get("models", list()):
             p = os.path.join(BASE, rel)
             if os.path.exists(p):
@@ -287,12 +358,25 @@ def cmd_run(specs, desktop=False):
     try:
         for spc in specs:
             if port_listening(spc["port"]):
-                print(f"  [OK] {spc['name']}: port {spc['port']} already in use - reusing")
-                continue
+                if _http_ok(f"http://127.0.0.1:{spc['port']}{spc['path']}"):
+                    print(f"  [OK] {spc['name']}: port {spc['port']} already healthy - reusing")
+                    continue
+                print(f"  [!!] {spc['name']}: port {spc['port']} busy but not healthy - clearing stale process")
+                _free_port(spc["port"])
+                if port_listening(spc["port"]):
+                    print(f"  [!!] {spc['name']}: port {spc['port']} still busy - skipping ({spc['name']})")
+                    if spc.get("required"):
+                        raise RuntimeError(f"{spc['name']}: port {spc['port']} is stuck - see logs/, try 'python launcher.py --stop'")
+                    continue
             proc = start_proc(spc)
             procs.append(proc)
             wait_s = STUDIO_WAIT_S if spc["port"] == 8088 else ENGINE_WAIT_S
-            if wait_health(spc["port"], spc["path"], proc, wait_s, spc["name"]):
+            hint = ""
+            if spc["port"] == 8087:
+                hint = "first start loads the model into VRAM (1-3 min) - silence is normal, do not press Ctrl+C"
+            elif spc["port"] == 8088:
+                hint = "starting FastAPI backend"
+            if wait_health(spc["port"], spc["path"], proc, wait_s, spc["name"], hint):
                 print(f"  [OK] {spc['name']}: healthy on {spc['port']}")
             elif spc["required"]:
                 raise RuntimeError(f"{spc['name']} failed to start - see logs/")
