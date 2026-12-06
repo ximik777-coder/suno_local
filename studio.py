@@ -426,6 +426,79 @@ async def toggle_like(track_id: str):
     save_tracks(tracks)
     return {"ok": True}
 
+@app.post("/api/rebuild")
+async def api_rebuild(body: dict):
+    """Constructor: re-glue existing chunk WAVs in a new order / with drops.
+    Old final WAV stays on disk as a backup; a versioned -vN.wav is created."""
+    track_id = str(body.get("track_id", ""))
+    try:
+        order = [int(x) for x in (body.get("order") or [])]
+    except Exception:
+        order = list()
+    try:
+        drop = {int(x) for x in (body.get("drop") or [])}
+    except Exception:
+        drop = set()
+    tracks = load_tracks()
+    t = next((x for x in tracks if x["id"] == track_id), None)
+    if not t:
+        return {"ok": False, "error": "track not found"}
+    by_no = {int(c["chunk"]): c for c in (t.get("chunks") or []) if str(c.get("chunk", "")).lstrip("-").isdigit()}
+    if not by_no:
+        return {"ok": False, "error": "\u0443 \u0442\u0440\u0435\u043a\u0430 \u043d\u0435\u0442 \u043a\u0443\u0441\u043a\u043e\u0432 \u0434\u043b\u044f \u0441\u0431\u043e\u0440\u043a\u0438"}
+    no_drop = sorted(n for n in by_no if n not in drop)
+    if not no_drop:
+        return {"ok": False, "error": "\u043d\u0435\u043b\u044c\u0437\u044f \u0438\u0441\u043a\u043b\u044e\u0447\u0438\u0442\u044c \u0432\u0441\u0435 \u043a\u0443\u0441\u043a\u0438"}
+    if order:
+        seq = [n for n in order if n in by_no and n not in drop]
+        seq += [n for n in no_drop if n not in seq]  # keep missed ones at the end
+    else:
+        seq = no_drop
+    buffers, sr_ref = None, None
+    loaded = list()
+    for n in seq:
+        fname = os.path.basename(str(by_no[n].get("url", "")))
+        fpath = os.path.join(OUTPUT_DIR, fname)
+        if not fname or not os.path.exists(fpath):
+            print(f"[Rebuild] chunk {n} file missing: {fpath}")
+            continue
+        data, sr = sf.read(fpath, always_2d=True)
+        loaded.append((n, data))
+        if sr_ref is None:
+            sr_ref = sr
+    if len(loaded) < 1:
+        return {"ok": False, "error": "\u0444\u0430\u0439\u043b\u044b \u043a\u0443\u0441\u043a\u043e\u0432 \u043d\u0435 \u043d\u0430\u0439\u0434\u0435\u043d\u044b"}
+    seq = [n for n, _ in loaded]
+    bufs = list()
+    for n, data in loaded:
+        if sr != sr_ref:
+            data, sr = _fit_sample_rate(data, sr, sr_ref)
+        bufs.append(data.astype(np.float32))
+    abc = t.get("abc", "")
+    bpm = _parse_bpm(t.get("style", ""), abc)
+    xf = 0.6 if abc else 0.4
+    glued = await asyncio.to_thread(glue_chunks, bufs, sr_ref, xf, bpm)
+    glued = await asyncio.to_thread(_trim_silence_gaps, glued, sr_ref)
+    glued = await asyncio.to_thread(_trim_loop_tail, glued, sr_ref)
+    glued = await asyncio.to_thread(_final_fade, glued, sr_ref)
+    glued = await asyncio.to_thread(lambda g: soft_limit(de_ess(g, sr_ref)), glued)
+    ver = int(t.get("version", 0) or 0) + 1
+    nname = f"{track_id}-v{ver}.wav"
+    while os.path.exists(os.path.join(OUTPUT_DIR, nname)):
+        ver += 1
+        nname = f"{track_id}-v{ver}.wav"
+    with open(os.path.join(OUTPUT_DIR, nname), "wb") as f:
+        sf.write(f, glued, sr_ref, format="WAV", subtype="FLOAT")
+    dur = int(round(sf.info(os.path.join(OUTPUT_DIR, nname)).duration))
+    t["version"] = ver
+    t["filename"] = nname
+    t["url"] = f"/output/{nname}"
+    t["duration"] = dur
+    t["rebuild"] = {"order": seq, "dropped": sorted(drop), "at": time.strftime("%H:%M")}
+    save_tracks(tracks)
+    print(f"[Rebuild] {track_id}: order={seq}, dropped={sorted(drop)}, version=v{ver}, {dur}s")
+    return {"ok": True, "url": t["url"], "order": seq, "dropped": sorted(drop), "version": ver, "duration": dur}
+
 @app.delete("/api/tracks/{track_id}")
 async def delete_track(track_id: str):
     tracks = load_tracks()

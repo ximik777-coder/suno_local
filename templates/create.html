@@ -88,6 +88,7 @@ option{background:#18181b}
     <div id="iLyr" class="lyr">Текст песни...</div>
     <div id="iQc" class="lyr" style="display:none"></div>
     <div id="iAbc" class="lyr" style="display:none;white-space:pre-wrap;font-family:monospace;font-size:11px;color:#eab308"></div>
+    <div id="iCon" class="lyr" style="display:none"></div>
   </div>
 </div>
 <div class="bar">
@@ -210,11 +211,67 @@ function pickTr(id){
   if(t.qc&&t.qc.length){ qcEl.style.display="block"; qcEl.innerHTML="\uD83C\uDFBC <b style='color:#f97316'>QC \u043a\u0443\u0441\u043a\u043e\u0432</b><br>" + t.qc.map(q=>{ const canRep=(t.chunks||[]).some(c=>c.chunk===q.chunk); return "\u041a\u0443\u0441\u043e\u043a " + q.chunk + " (" + q.tag + "): \u0448\u0432\u043e\u0432 " + q.seams + ", \u043f\u0440\u0438\u0432\u044f\u0437\u043a\u0430 " + (q.ref?"\u2713":"\u2717") + (q.repainted?" | \u21bb \u043e\u0431\u043d\u043e\u0432\u043b\u0451\u043d":"") + (canRep? ' <button class="chip" onclick="repaintChunk(event,\'' + t.id + '\',' + q.chunk + ',\'' + (t.seed||"") + '\')">repaint</button>' : ""); }).join("<br>"); } else { qcEl.style.display="none"; }
   const abcEl=document.getElementById("iAbc");
   if(t.abc){ abcEl.style.display="block"; abcEl.innerText="🎼 Партитура:\n"+t.abc; } else { abcEl.style.display="none"; }
+  conInit(t);
   document.getElementById("pCov").style.background=t.cover;
   document.getElementById("pTit").innerText=t.title;
   document.getElementById("dlBtn").href=t.url;
   au.src=t.url; au.play(); document.getElementById("ppBtn").innerText="||";
 }
+let cTid = null, cOrder = [], cDrop = new Set();
+function conInit(t){
+  cTid = t.id; cDrop = new Set();
+  const nos = (t.chunks||[]).filter(c=>c.chunk!==undefined && c.chunk!==null).map(c=>+c.chunk).sort((a,b)=>a-b);
+  cOrder = nos.slice();
+  const el = document.getElementById("iCon");
+  if(!cOrder.length){ el.style.display="none"; return; }
+  el.style.display="block";
+  conDraw();
+}
+function conDraw(){
+  const el = document.getElementById("iCon");
+  const t = allTracks.find(x=>x.id===cTid);
+  if(!cOrder.length || !t){ el.style.display="none"; return; }
+  el.innerHTML = "\uD83C\uDF9B <b style='color:#8b5cf6'>\u041a\u043e\u043d\u0441\u0442\u0440\u0443\u043a\u0442\u043e\u0440</b>"
+    + (t.version ? " \u2022 \u0432\u0435\u0440\u0441\u0438\u044f v" + t.version : "")
+    + (t.rebuild && t.rebuild.dropped && t.rebuild.dropped.length ? " \u2022 \u0431\u0435\u0437: " + t.rebuild.dropped.join(",") : "") + "<br>"
+    + cOrder.map((n,i)=>{
+      const c=(t.chunks||[]).find(x=>+x.chunk===n);
+      const tag=(c&&c.tag)?c.tag:("\u041a\u0443\u0441\u043e\u043a "+n);
+      const off=cDrop.has(n);
+      return "<div style='display:flex;align-items:center;gap:6px;padding:3px 0;"+(off?"opacity:.4":"")+"'>"
+        + "<span style='width:18px;color:#71717a'>"+(i+1)+".</span>"
+        + "<span style='flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap'>"+tag+"</span>"
+        + "<button class='chip' onclick='conUp("+i+")'>\u25B2</button>"
+        + "<button class='chip' onclick='conDn("+i+")'>\u25BC</button>"
+        + "<button class='chip' onclick='conPlay("+n+")'>\u25B7</button>"
+        + "<button class='chip' onclick='conDrop("+n+")'>"+(off?"\u21A9":"\u2715")+"</button>"
+        + "</div>";
+    }).join("")
+    + "<button class='chip' style='margin-top:6px;width:100%' onclick='conBuild()'>\uD83C\uDF9B \u041F\u0435\u0440\u0435\u0441\u043E\u0431\u0440\u0430\u0442\u044C \u0442\u0440\u0435\u043A</button>"
+    + "<div style='font-size:10px;color:#71717a;margin-top:4px'>\u25B2\u25BC \u043F\u043E\u0440\u044F\u0434\u043E\u043A \u2022 \u25B7 \u043F\u043E\u0441\u043B\u0443\u0448\u0430\u0442\u044C \u2022 \u2715 \u0438\u0441\u043A\u043B\u044E\u0447\u0438\u0442\u044C \u2022 \u21A9 \u0432\u0435\u0440\u043D\u0443\u0442\u044C. \u0421\u0442\u0430\u0440\u0430\u044F \u0432\u0435\u0440\u0441\u0438\u044F \u043E\u0441\u0442\u0430\u0451\u0442\u0441\u044F \u0432 output</div>";
+}
+function conSwap(i,j){ if(j<0||j>=cOrder.length) return; const tmp=cOrder[i]; cOrder[i]=cOrder[j]; cOrder[j]=tmp; conDraw(); }
+function conUp(i){ conSwap(i,i-1); }
+function conDn(i){ conSwap(i,i+1); }
+function conDrop(n){
+  if(cDrop.has(n)) cDrop.delete(n); else cDrop.add(n);
+  if(cOrder.filter(x=>!cDrop.has(x)).length===0) cDrop.delete(n);
+  conDraw();
+}
+function conPlay(n){
+  const t=allTracks.find(x=>x.id===cTid); if(!t) return;
+  const c=(t.chunks||[]).find(x=>+x.chunk===n); if(!c) return;
+  au.src=c.url; au.play(); document.getElementById("ppBtn").innerText="||";
+}
+async function conBuild(){
+  if(!cTid) return;
+  const r=await fetch("/api/rebuild",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({track_id:cTid, order:cOrder, drop:[...cDrop]})});
+  const d=await r.json();
+  if(d.error){ alert(d.error); return; }
+  await refresh();
+  pickTr(cTid);
+}
+
 function togglePlay(){
   if(!au.src) return;
   if(au.paused){ au.play(); document.getElementById("ppBtn").innerText="||"; }
