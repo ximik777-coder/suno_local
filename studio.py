@@ -22,6 +22,31 @@ from fastapi.templating import Jinja2Templates
 YUE_BASE = "http://127.0.0.1:8087"
 ACE_BASE = os.environ.get("ACE_BASE", "http://127.0.0.1:8089")
 ENGINE_TIMEOUT_S = float(os.environ.get("ENGINE_TIMEOUT_S", "1800"))
+VRAM_MIN_FREE_MI = float(os.environ.get("VRAM_MIN_FREE_MI", "1500"))
+VRAM_WAIT_S = float(os.environ.get("VRAM_WAIT_S", "90"))
+
+async def _vram_guard(what):
+    """Wait for enough free VRAM before a heavy engine job.
+    Silent pass-through when nvidia-smi is unavailable (no GPU data)."""
+    first = True
+    deadline = time.monotonic() + VRAM_WAIT_S
+    while True:
+        gpu, vram = _nvidia_info()
+        if not vram or vram[1] <= 0:
+            return
+        used, total = vram
+        free = total - used
+        if free >= VRAM_MIN_FREE_MI:
+            if not first:
+                print(f"[VRAM] {what}: {free:.0f} MiB free — go")
+            return
+        if first:
+            print(f"[VRAM] {what}: only {free:.0f}/{total:.0f} MiB free (need {VRAM_MIN_FREE_MI:.0f}), waiting up to {VRAM_WAIT_S:.0f}s...")
+            first = False
+        if time.monotonic() >= deadline:
+            print(f"[VRAM] {what}: still low after {VRAM_WAIT_S:.0f}s — trying anyway")
+            return
+        await asyncio.sleep(2.0)
 
 def _poll_deadline():
     return time.monotonic() + ENGINE_TIMEOUT_S
@@ -786,6 +811,7 @@ def _fit_sample_rate(data, sr, target_sr):
     return np.stack(cols, axis=1), target_sr
 
 async def _yue_synth(session, payload):
+    await _vram_guard("yue synth")
     async with session.post(f"{YUE_BASE}/synth", json=payload) as resp:
         if resp.status != 200:
             raise RuntimeError(f"synth failed: {resp.status}")
@@ -839,6 +865,7 @@ async def _yue_tokenize(session, audio_bytes) -> str:
 
 async def _ace_minus(session, caption, duration):
     payload = {"caption": caption, "lyrics": "[Instrumental]", "duration": round(float(duration), 1), "output_format": "wav16", "lm_batch_size": 1, "synth_batch_size": 1, "seed": -1}
+    await _vram_guard("ace minus")
     async with session.post(f"{ACE_BASE}/synth", json=payload) as resp:
         if resp.status != 200:
             raise RuntimeError(f"ace synth failed: {resp.status}")
@@ -1179,6 +1206,7 @@ async def _run_super_job(local_id, title, style, lyrics, body):
                     n_codes_dbg = len([x for x in codes.split(",") if x.strip()])
                     print(f"[Super] chunk {i + 1}: vocal with binding failed ({e}); codes={n_codes_dbg}, voc_dur={voc_dur:.1f}s; breather 5s, second chance with binding")
                     ACTIVE_JOBS[local_id]["stage"] = f"Кусок {i + 1}/{len(sections)} ({tag}): второй шанс привязки"
+                    await _vram_guard("binding second chance")
                     await asyncio.sleep(5.0)
                     try:
                         voc = await _yue_synth(session, vp)
