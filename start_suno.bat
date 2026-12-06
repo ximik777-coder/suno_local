@@ -3,7 +3,7 @@ title Suno Local Launcher
 cd /d %~dp0
 chcp 65001 >nul
 
-python launcher.py %*
+python launcher.py --desktop %*
 if errorlevel 1 (
   echo.
   echo [Launcher] Exit code %errorlevel% - check messages above.

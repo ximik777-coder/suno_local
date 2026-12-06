@@ -1775,6 +1775,8 @@ async def api_sysload():
     }
 
 def open_browser():
+    if os.environ.get("STUDIO_NO_BROWSER"):
+        return
     time.sleep(1.5)
     webbrowser.open("http://127.0.0.1:8088")
 

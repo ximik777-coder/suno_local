@@ -15,6 +15,7 @@ Usage:
 """
 
 import argparse
+import importlib.util
 import os
 import shutil
 import signal
@@ -156,6 +157,11 @@ def environment_check(specs):
         if port_listening(spc["port"]):
             rows.append(("OK", "port", f"{spc['port']} already listening (will reuse)"))
 
+    if importlib.util.find_spec("PySide6"):
+        rows.append(("OK", "PySide6", "desktop UI available (--desktop)"))
+    else:
+        rows.append(("--", "PySide6", "not installed - browser UI (pip install PySide6)"))
+
     for rel in ("studio.py", "templates/create.html"):
         p = os.path.join(BASE, rel)
         if os.path.exists(p):
@@ -171,7 +177,7 @@ def start_proc(spc):
     log = open(os.path.join(LOG_DIR, f"{spc['name'].replace(' ', '_').lower()}.log"), "ab", buffering=0)
     log.write(f"\n===== start {time.strftime('%Y-%m-%d %H:%M:%S')} =====\n".encode())
     proc = subprocess.Popen(
-        spc["cmd"], cwd=spc.get("cwd", BASE),
+        spc["cmd"], cwd=spc.get("cwd", BASE), env=spc.get("env"),
         stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
     pidfile = os.path.join(LOG_DIR, f"{spc['name'].replace(' ', '_').lower()}.pid")
     with open(pidfile, "w") as f:
@@ -261,7 +267,7 @@ def cmd_stop(specs):
     return 0
 
 
-def cmd_run(specs):
+def cmd_run(specs, desktop=False):
     print("=" * 58)
     print(" SUNO LOCAL STUDIO - LAUNCHER")
     print("=" * 58)
@@ -272,6 +278,10 @@ def cmd_run(specs):
         print("[!!] environment check failed - fix [!!] rows above (models: python download_all.py)")
         return 1
     os.makedirs(LOG_DIR, exist_ok=True)
+    if desktop:
+        for spc in specs:
+            if spc["port"] == 8088:
+                spc["env"] = dict(os.environ, STUDIO_NO_BROWSER="1")
 
     procs = list()
     try:
@@ -288,11 +298,24 @@ def cmd_run(specs):
                 raise RuntimeError(f"{spc['name']} failed to start - see logs/")
             else:
                 print(f"  [--] {spc['name']}: not healthy - continuing without it")
+        desk = None
+        if desktop:
+            if importlib.util.find_spec("PySide6"):
+                print("  [..] starting desktop UI...")
+                desk = start_proc({"name": "Desktop UI", "port": 0, "path": "",
+                                   "required": True,
+                                   "cmd": [sys.executable, "-u", os.path.join(BASE, "desktop", "suno_app.py")],
+                                   "cwd": BASE})
+            else:
+                print("  [--] PySide6 not installed - browser UI (pip install PySide6)")
         print("=" * 58)
         print(" READY: http://127.0.0.1:8088  (Ctrl+C to stop everything)")
         print("=" * 58)
         while True:
             time.sleep(2)
+            if desk is not None and desk.poll() is not None:
+                print("[..] desktop window closed - stopping backend")
+                break
             for p in procs:
                 if p.poll() is not None:
                     raise RuntimeError(f"a child process exited (code {p.returncode}) - stopping all")
@@ -308,13 +331,15 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description="Suno Local Desktop Launcher")
     ap.add_argument("--check", action="store_true", help="environment check only, do not start")
     ap.add_argument("--stop", action="store_true", help="stop running engines/studio")
+    ap.add_argument("--desktop", action="store_true",
+                    help="run the native PySide6 window instead of the browser")
     a = ap.parse_args(argv)
     specs = [spec_yue(), spec_ace(), spec_studio()]
     if a.check:
         return cmd_check(specs)
     if a.stop:
         return cmd_stop(specs)
-    return cmd_run(specs)
+    return cmd_run(specs, desktop=a.desktop)
 
 
 if __name__ == "__main__":
