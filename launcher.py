@@ -338,6 +338,22 @@ def cmd_stop(specs):
     return 0
 
 
+def _exe_missing(spc):
+    """True if the spec's executable does not exist on disk.
+
+    Engine specs whose cmd is the python interpreter itself always count as
+    present. Used to skip optional engines (e.g. ACE-Step) instead of
+    crashing with FileNotFoundError inside start_proc.
+    """
+    exe = spc.get("exe") or (spc["cmd"][0] if spc.get("cmd") else None)
+    if not exe:
+        return False
+    exe = str(exe)
+    if exe.startswith(sys.executable) or not os.path.dirname(exe):
+        return False  # interpreter itself or a bare name resolved via PATH
+    return not os.path.exists(exe)
+
+
 def cmd_run(specs, desktop=False):
     print("=" * 58)
     print(" SUNO LOCAL STUDIO - LAUNCHER")
@@ -357,6 +373,11 @@ def cmd_run(specs, desktop=False):
     procs = list()
     try:
         for spc in specs:
+            if _exe_missing(spc):
+                if spc.get("required", False):
+                    raise RuntimeError(f"{spc['name']}: executable missing: {spc['cmd'][0]}")
+                print(f"  [--] {spc['name']}: executable not found - skipping (optional)")
+                continue
             if port_listening(spc["port"]):
                 if _http_ok(f"http://127.0.0.1:{spc['port']}{spc['path']}"):
                     print(f"  [OK] {spc['name']}: port {spc['port']} already healthy - reusing")
