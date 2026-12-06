@@ -4,9 +4,4 @@ output/
 models/
 engine_win/
 engine/
-acestep/
 logs/
-*.gguf
-*.wav
-*.flac
-*.pid
