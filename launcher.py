@@ -1,0 +1,321 @@
+#!/usr/bin/env python3
+"""Suno Local Desktop Launcher (Stage 5).
+
+One command that does everything the old .bat did, plus:
+- environment check (Python, GPU/VRAM, models, engine executables, ports)
+- engine startup with real /health polling (no blind "timeout /t 3")
+- unified logs/ directory, PID files for process management
+- graceful stop of every child on Ctrl+C or `launcher.py --stop`
+- `--check` mode: verify the environment without starting anything
+
+Usage:
+  python launcher.py              # full startup
+  python launcher.py --check      # environment check only
+  python launcher.py --stop       # stop running engines/studio
+"""
+
+import argparse
+import os
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+import urllib.request
+
+BASE = os.path.dirname(os.path.abspath(__file__))
+LOG_DIR = os.path.join(BASE, "logs")
+ENGINE_WAIT_S = 300.0   # Q8_0 model load into VRAM can be slow
+STUDIO_WAIT_S = 60.0
+STOP_GRACE_S = 8.0
+
+YUE_EXE = os.path.join(BASE, "engine_win", "yue-server.exe")
+ACE_EXE = os.path.join(BASE, "acestep", "ace-server.exe")
+
+YUE_MODELS = [
+    "models/YuE2-3B-Q8_0.gguf",
+    "models/YuE2-Vae-F32.gguf",
+    "models/yue2-mothersuperior-realaudio-tokenizer-v4-Q8_0.gguf",
+    "models/SheetSage2-Q8_0.gguf",
+]
+
+
+def yue_cmd():
+    return [YUE_EXE,
+            "--model", "models/YuE2-3B-Q8_0.gguf",
+            "--vae", "models/YuE2-Vae-F32.gguf",
+            "--tokenizer", "models/yue2-mothersuperior-realaudio-tokenizer-v4-Q8_0.gguf",
+            "--transcriber", "models/SheetSage2-Q8_0.gguf",
+            "--max-seq", "12288",
+            "--port", "8087"]
+
+
+def spec_yue():
+    return {"name": "YuE2 CUDA Engine", "port": 8087, "path": "/health",
+            "required": True, "cmd": yue_cmd(), "cwd": BASE,
+            "models": YUE_MODELS}
+
+
+def spec_ace():
+    return {"name": "ACE-Step Engine", "port": 8089, "path": "/health",
+            "required": False, "cmd": [ACE_EXE, "--models", "models",
+                                       "--host", "127.0.0.1", "--port", "8089"],
+            "cwd": os.path.join(BASE, "acestep"), "exe": ACE_EXE}
+
+
+def spec_studio():
+    return {"name": "Studio", "port": 8088, "path": "/api/health",
+            "required": True, "cmd": [sys.executable, "-u", os.path.join(BASE, "studio.py")],
+            "cwd": BASE}
+
+
+def _http_ok(url, timeout=2.0):
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+
+def port_listening(port, host="127.0.0.1"):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(0.5)
+    try:
+        return s.connect_ex((host, port)) == 0
+    finally:
+        s.close()
+
+
+def wait_health(port, path, proc=None, wait_s=STUDIO_WAIT_S, name=""):
+    """Poll http://127.0.0.1:{port}{path} until 200, deadline, or proc death."""
+    url = f"http://127.0.0.1:{port}{path}"
+    deadline = time.monotonic() + wait_s
+    while time.monotonic() < deadline:
+        if proc is not None and proc.poll() is not None:
+            print(f"  [!!] {name}: process exited with code {proc.returncode}")
+            return False
+        if _http_ok(url):
+            return True
+        time.sleep(1.0)
+    print(f"  [!!] {name}: no response from {url} after {int(wait_s)}s")
+    return False
+
+
+def _gpu_info():
+    """Return (name, used_mi, total_mi) or None if nvidia-smi is unavailable."""
+    exe = shutil.which("nvidia-smi") or (r"C:\Windows\System32\nvidia-smi.exe" if os.name == "nt" else None)
+    if not exe or not os.path.exists(exe):
+        return None
+    try:
+        out = subprocess.run(
+            [exe, "--query-gpu=name,memory.used,memory.total", "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=3).stdout
+        parts = out.strip().splitlines()[0].split(", ")
+        return (parts[0], float(parts[1]), float(parts[2]))
+    except Exception:
+        return None
+
+
+def environment_check(specs):
+    """Returns (rows, required_ok). rows: (status, label, detail)."""
+    rows = list()
+    ok = True
+
+    v = sys.version_info
+    rows.append(("OK" if v >= (3, 9) else "!!", "Python",
+                 f"{v.major}.{v.minor}.{v.micro}" + ("" if v >= (3, 9) else " (need 3.9+)")))
+    if v < (3, 9):
+        ok = False
+
+    gpu = _gpu_info()
+    if gpu:
+        rows.append(("OK", "GPU", f"{gpu[0]}, VRAM {gpu[1]:.0f}/{gpu[2]:.0f} MiB"))
+    else:
+        rows.append(["--", "GPU", "nvidia-smi not found - engines will fail on generation"])
+
+    for spc in specs:
+        exe = spc.get("exe") or (spc["cmd"][0] if spc.get("cmd") else None)
+        have = exe and (exe.startswith(sys.executable) or os.path.exists(str(exe)))
+        if not have and spc.get("required"):
+            rows.append(("!!", f"{spc['name']} exe", f"missing: {exe}"))
+            ok = False
+        elif not have:
+            rows.append(("--", f"{spc['name']} exe", f"not found: {exe} (optional)"))
+        else:
+            rows.append(("OK", f"{spc['name']} exe", str(exe)))
+        for rel in spc.get("models", list()):
+            p = os.path.join(BASE, rel)
+            if os.path.exists(p):
+                rows.append(("OK", "model", f"{rel} ({os.path.getsize(p) // (1024 * 1024)} MB)"))
+            elif spc.get("required"):
+                rows.append(("!!", "model", f"MISSING: {p}"))
+                ok = False
+            else:
+                rows.append(("--", "model", f"missing (optional): {rel}"))
+        if port_listening(spc["port"]):
+            rows.append(("OK", "port", f"{spc['port']} already listening (will reuse)"))
+
+    for rel in ("studio.py", "templates/create.html"):
+        p = os.path.join(BASE, rel)
+        if os.path.exists(p):
+            rows.append(("OK", "file", rel))
+        else:
+            rows.append(("!!", "file", f"MISSING: {p}"))
+            ok = False
+    return rows, ok
+
+
+def start_proc(spc):
+    os.makedirs(LOG_DIR, exist_ok=True)
+    log = open(os.path.join(LOG_DIR, f"{spc['name'].replace(' ', '_').lower()}.log"), "ab", buffering=0)
+    log.write(f"\n===== start {time.strftime('%Y-%m-%d %H:%M:%S')} =====\n".encode())
+    proc = subprocess.Popen(
+        spc["cmd"], cwd=spc.get("cwd", BASE),
+        stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+    pidfile = os.path.join(LOG_DIR, f"{spc['name'].replace(' ', '_').lower()}.pid")
+    with open(pidfile, "w") as f:
+        f.write(str(proc.pid))
+    print(f"  [..] {spc['name']}: started pid {proc.pid}, log logs/{os.path.basename(log.name)}")
+    return proc
+
+
+def _pidfiles():
+    out = list()
+    if os.path.isdir(LOG_DIR):
+        for fn in sorted(os.listdir(LOG_DIR)):
+            if fn.endswith(".pid"):
+                with open(os.path.join(LOG_DIR, fn)) as f:
+                    try:
+                        out.append((fn[:-4], int(f.read().strip())))
+                    except Exception:
+                        pass
+    return out
+
+
+def _alive(pid):
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except (OSError, ProcessLookupError):
+        return False
+
+
+def stop_all(procs=None):
+    """Terminate children (given or from pid files). Safe to call twice."""
+    targets = list()
+    for p in (procs or list()):
+        targets.append((getattr(p, "pid", 0), p))
+    if not targets:
+        targets = [(pid, None) for _, pid in _pidfiles()]
+    for pid, proc in targets:
+        if not _alive(pid):
+            continue
+        print(f"  [..] stopping pid {pid}...")
+        try:
+            if proc is not None:
+                proc.terminate()
+            else:
+                os.kill(pid, signal.SIGTERM)
+        except Exception:
+            pass
+    deadline = time.monotonic() + STOP_GRACE_S
+    for pid, proc in targets:
+        while _alive(pid) and time.monotonic() < deadline:
+            time.sleep(0.2)
+        if _alive(pid):
+            print(f"  [!!] pid {pid} did not stop, killing")
+            try:
+                if proc is not None:
+                    proc.kill()
+                else:
+                    os.kill(pid, signal.SIGKILL)
+            except Exception:
+                pass
+    if os.path.isdir(LOG_DIR):
+        for fn in os.listdir(LOG_DIR):
+            if fn.endswith(".pid"):
+                try:
+                    os.remove(os.path.join(LOG_DIR, fn))
+                except Exception:
+                    pass
+
+
+def cmd_check(specs):
+    print("Suno Local - environment check")
+    rows, ok = environment_check(specs)
+    for st, label, detail in rows:
+        print(f"  [{st}] {label:<12} {detail}")
+    print("RESULT:", "READY" if ok else "PROBLEMS FOUND (see [!!] rows)")
+    return 0 if ok else 1
+
+
+def cmd_stop(specs):
+    print("Suno Local - stopping engines/studio")
+    for name, pid in _pidfiles():
+        print(f"  [..] pid file: {name} -> {pid}")
+    stop_all()
+    print("DONE")
+    return 0
+
+
+def cmd_run(specs):
+    print("=" * 58)
+    print(" SUNO LOCAL STUDIO - LAUNCHER")
+    print("=" * 58)
+    rows, ok = environment_check(specs)
+    for st, label, detail in rows:
+        print(f"  [{st}] {label:<12} {detail}")
+    if not ok:
+        print("[!!] environment check failed - fix [!!] rows above (models: python download_all.py)")
+        return 1
+    os.makedirs(LOG_DIR, exist_ok=True)
+
+    procs = list()
+    try:
+        for spc in specs:
+            if port_listening(spc["port"]):
+                print(f"  [OK] {spc['name']}: port {spc['port']} already in use - reusing")
+                continue
+            proc = start_proc(spc)
+            procs.append(proc)
+            wait_s = STUDIO_WAIT_S if spc["port"] == 8088 else ENGINE_WAIT_S
+            if wait_health(spc["port"], spc["path"], proc, wait_s, spc["name"]):
+                print(f"  [OK] {spc['name']}: healthy on {spc['port']}")
+            elif spc["required"]:
+                raise RuntimeError(f"{spc['name']} failed to start - see logs/")
+            else:
+                print(f"  [--] {spc['name']}: not healthy - continuing without it")
+        print("=" * 58)
+        print(" READY: http://127.0.0.1:8088  (Ctrl+C to stop everything)")
+        print("=" * 58)
+        while True:
+            time.sleep(2)
+            for p in procs:
+                if p.poll() is not None:
+                    raise RuntimeError(f"a child process exited (code {p.returncode}) - stopping all")
+    except KeyboardInterrupt:
+        print("\n[..] Ctrl+C - stopping engines and studio...")
+    finally:
+        stop_all(procs)
+        print("[OK] all stopped. Logs are in logs/")
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Suno Local Desktop Launcher")
+    ap.add_argument("--check", action="store_true", help="environment check only, do not start")
+    ap.add_argument("--stop", action="store_true", help="stop running engines/studio")
+    a = ap.parse_args(argv)
+    specs = [spec_yue(), spec_ace(), spec_studio()]
+    if a.check:
+        return cmd_check(specs)
+    if a.stop:
+        return cmd_stop(specs)
+    return cmd_run(specs)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
