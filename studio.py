@@ -21,6 +21,14 @@ from fastapi.templating import Jinja2Templates
 
 YUE_BASE = "http://127.0.0.1:8087"
 ACE_BASE = os.environ.get("ACE_BASE", "http://127.0.0.1:8089")
+ENGINE_TIMEOUT_S = float(os.environ.get("ENGINE_TIMEOUT_S", "1800"))
+
+def _poll_deadline():
+    return time.monotonic() + ENGINE_TIMEOUT_S
+
+def _poll_check(deadline, what):
+    if time.monotonic() > deadline:
+        raise RuntimeError(f"{what}: engine timeout after {ENGINE_TIMEOUT_S:.0f}s (stuck or crashed)")
 OUTPUT_DIR = os.path.abspath("output")
 DB_FILE = os.path.join(OUTPUT_DIR, "tracks.json")
 os.makedirs(OUTPUT_DIR, exist_ok=True)
@@ -82,17 +90,32 @@ def _dump_job_log(job, local_id):
         pass
 
 def load_tracks():
-    if not os.path.exists(DB_FILE):
-        return list()
-    try:
-        with open(DB_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
-        return list()
+    for path in (DB_FILE, DB_FILE + ".bak"):
+        if not os.path.exists(path):
+            continue
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, list):
+                return data
+        except Exception:
+            continue
+    return list()
 
 def save_tracks(tracks):
-    with open(DB_FILE, "w", encoding="utf-8") as f:
+    tmp = DB_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
         json.dump(tracks, f, ensure_ascii=False, indent=2)
+        f.flush()
+        os.fsync(f.fileno())
+    try:
+        if os.path.exists(DB_FILE):
+            shutil.copyfile(DB_FILE, DB_FILE + ".bak")
+        os.replace(tmp, DB_FILE)
+    except Exception:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise
 
 import io
 import numpy as np
@@ -428,7 +451,9 @@ async def tokenize_audio(file: UploadFile = File(...)):
                 raise HTTPException(status_code=400, detail=await resp.text())
             job = await resp.json()
             job_id = job["id"]
+        dl = _poll_deadline()
         while True:
+            _poll_check(dl, "tokenize")
             await asyncio.sleep(0.5)
             async with session.get(f"{YUE_BASE}/job?id={job_id}") as st_resp:
                 st = await st_resp.json()
@@ -664,7 +689,7 @@ def _trim_silence_gaps(data, sr, win_s=0.1, max_gap=3.0, rel=0.03):
     env = np.sqrt((mono[:n * win].reshape(n, win) ** 2).mean(axis=1))
     thr = max(rel * float(np.percentile(env, 95)), 1e-4)
     quiet = env < thr
-    keep = np.ones(len(data), dtype=bool)
+    cuts = list()
     i = 0
     while i < n:
         if quiet[i]:
@@ -675,14 +700,35 @@ def _trim_silence_gaps(data, sr, win_s=0.1, max_gap=3.0, rel=0.03):
             if run > max_gap * sr:
                 cut = int(run - max_gap * sr)
                 start = i * win + int(max_gap * sr) // 2
-                keep[start:start + cut] = False
+                cuts.append((start, start + cut))
             i = j
         else:
             i += 1
-    if keep.all():
+    edge = max(1, int(0.02 * sr))
+    xf = max(1, int(0.01 * sr))
+    cuts = [(a, b) for a, b in cuts if b > a + 2 * edge and b < len(data)]
+    if not cuts:
         return data
-    print(f"[Postprocess] silence gaps compressed: {int((~keep).sum() / sr)}s removed")
-    return data[keep]
+    segs, junctions, prev, pos = list(), list(), 0, 0
+    for a, b in cuts:
+        a2 = min(max(a, edge), len(data) - edge)
+        b2 = min(len(data), max(a2 + edge, b))
+        left = data[prev:a2]
+        segs.append(left)
+        pos += len(left)
+        junctions.append(pos)
+        prev = b2
+    segs.append(data[prev:])
+    glued = np.concatenate(segs, axis=0)
+    for p in junctions:
+        fo = min(xf, p)
+        if fo > 0:
+            glued[p - fo:p] *= np.linspace(1.0, 0.0, fo)[:, None]
+        fi = min(xf, len(glued) - p)
+        if fi > 0:
+            glued[p:p + fi] *= np.linspace(0.0, 1.0, fi)[:, None]
+    print(f"[Postprocess] silence gaps compressed: {len(cuts)} splice(s), {int(sum(b - a for a, b in cuts) / sr)}s removed, fade-joined")
+    return glued
 
 def _split_long_sections(sections, style, max_lines=4):
     out = list()
@@ -738,7 +784,9 @@ async def _yue_synth(session, payload):
         if resp.status != 200:
             raise RuntimeError(f"synth failed: {resp.status}")
         yue_id = (await resp.json())["id"]
+    dl = _poll_deadline()
     while True:
+        _poll_check(dl, "synth")
         await asyncio.sleep(0.5)
         async with session.get(f"{YUE_BASE}/job?id={yue_id}") as st_resp:
             st = await st_resp.json()
@@ -762,7 +810,9 @@ async def _yue_tokenize(session, audio_bytes) -> str:
             if resp.status != 200:
                 return ""
             jid = (await resp.json())["id"]
+        dl = _poll_deadline()
         while True:
+            _poll_check(dl, "tokenize")
             await asyncio.sleep(0.5)
             async with session.get(f"{YUE_BASE}/job?id={jid}") as st_resp:
                 st = await st_resp.json()
@@ -787,7 +837,9 @@ async def _ace_minus(session, caption, duration):
         if resp.status != 200:
             raise RuntimeError(f"ace synth failed: {resp.status}")
         ace_id = (await resp.json())["id"]
+    dl = _poll_deadline()
     while True:
+        _poll_check(dl, "ace synth")
         await asyncio.sleep(1.0)
         async with session.get(f"{ACE_BASE}/job?id={ace_id}") as st_resp:
             st = await st_resp.json()
@@ -850,7 +902,9 @@ async def _yue_transcribe(session, audio_bytes):
             break
     else:
         raise RuntimeError("transcribe failed: 413")
+    dl = _poll_deadline()
     while True:
+        _poll_check(dl, "transcribe")
         await asyncio.sleep(1.0)
         async with session.get(f"{YUE_BASE}/job?id={job_id}") as st_resp:
             st = await st_resp.json()
@@ -1350,7 +1404,9 @@ async def _run_job(local_id, title, payload):
                 res = await resp.json()
                 yue_id = res["id"]
                 ACTIVE_JOBS[local_id]["yue_id"] = yue_id
+            dl = _poll_deadline()
             while True:
+                _poll_check(dl, "engine job")
                 await asyncio.sleep(0.5)
                 if local_id not in ACTIVE_JOBS:
                     return
