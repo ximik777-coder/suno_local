@@ -265,38 +265,29 @@ def _snap_beat(pos: int, sr: int, bpm: float, div: int = 2) -> int:
 def _binding_window(avail_s: float) -> float:
     return max(2.0, min(8.0, avail_s - 2.5))
 
-def smooth_seams(data, sr, bpm: float = 120.0):
-    rms = np.sqrt(np.mean(data**2, axis=1))
-    hop = int(0.25 * sr)
-    half = int(0.25 * sr)
-    w = int(0.15 * sr)
+def smooth_seams(data, sr, bpm: float = 120.0, positions=None):
+    """Blend ONLY at explicit seam positions (sample indices).
+    Full-track RMS scanning removed: loudness jumps are usually musical
+    accents (kicks, chorus entries), not seams. Real seams are chunk
+    boundaries handled by glue_chunks crossfades."""
+    if not positions:
+        return 0
     n = len(data)
-    seams = list()
-    for i in range(half, n - half, hop):
-        prev_e = np.mean(rms[i - half:i])
-        curr_e = np.mean(rms[i:i + half])
-        if max(prev_e, curr_e) < 0.03 or prev_e <= 0:
-            continue
-        if curr_e < prev_e * 0.55 or curr_e > prev_e * 1.9:
-            if seams and i - seams[-1] < 2 * w:
-                continue
-            seams.append(i)
-    snapped = list()
-    for i in seams:
-        j = _snap_beat(i, sr, bpm, div=2)
+    w = int(0.15 * sr)
+    done, last = 0, -(10 ** 9)
+    for pos in sorted(int(p) for p in positions):
+        j = _snap_beat(pos, sr, bpm, div=2)
         if j - w < 0 or j + w > n:
             continue
-        if snapped and j - snapped[-1] < 2 * w:
+        if j - last < 2 * w:
             continue
-        snapped.append(j)
-    for i in snapped:
-        if i - w < 0 or i + w > n:
-            continue
-        seg_prev = data[i - w:i]
-        seg_next = data[i:i + w]
+        last = j
+        seg_prev = data[j - w:j]
+        seg_next = data[j:j + w]
         t = np.linspace(0.0, 1.0, w)[:, None]
-        data[i:i + w] = seg_next * np.sin(t * np.pi / 2) + seg_prev * np.cos(t * np.pi / 2)
-    return len(snapped)
+        data[j:j + w] = seg_next * np.sin(t * np.pi / 2) + seg_prev * np.cos(t * np.pi / 2)
+        done += 1
+    return done
 
 def postprocess_audio(audio_bytes: bytes, ext: str, bpm: float = 120.0):
     try:
@@ -310,7 +301,7 @@ def postprocess_audio(audio_bytes: bytes, ext: str, bpm: float = 120.0):
             audio_bytes = bytes(b)
         data, sr = sf.read(io.BytesIO(audio_bytes), always_2d=True)
         data = trim_parasitic_tail(data, sr)
-        n_seams = smooth_seams(data, sr, bpm)
+        n_seams = 0  # full-track seam scan disabled: RMS jumps are musical accents, not seams
         rms = np.sqrt(np.mean(data**2, axis=1))
         step = int(0.5 * sr)
         scan_interval = int(5.0 * sr)
@@ -745,7 +736,22 @@ def _split_long_sections(sections, style, max_lines=4):
 
 def glue_chunks(buffers, sr, xf: float = 0.4, bpm: float = 120.0):
     nch = max(b.shape[1] for b in buffers)
-    ov = max(1, min(int(xf * sr), min(len(b) for b in buffers)))
+    base = max(1, int(xf * sr))
+    min_b = min(len(b) for b in buffers)
+    ov = max(1, min(base, min_b))
+    # adaptive: longer crossfade when boundary contrast is high (loud<->quiet)
+    try:
+        ratio_max = 1.0
+        for k in range(len(buffers) - 1):
+            tail = buffers[k][-base:]
+            head = buffers[k + 1][:base]
+            e1 = float(np.sqrt(np.mean(tail.astype(np.float64) ** 2)) + 1e-9)
+            e2 = float(np.sqrt(np.mean(head.astype(np.float64) ** 2)) + 1e-9)
+            ratio_max = max(ratio_max, max(e1, e2) / min(e1, e2))
+        scale = min(2.0, 0.75 + 0.25 * ratio_max)
+        ov = max(1, min(int(0.9 * sr), min_b, int(base * scale)))
+    except Exception:
+        pass
     pieces = list()
     for b in buffers:
         if b.shape[1] < nch:
@@ -1107,7 +1113,7 @@ async def _run_super_job(local_id, title, style, lyrics, body):
                     else:
                         data, sr = _fit_sample_rate(data, sr, sr_ref)
                     data = trim_parasitic_tail(data, sr)
-                    n_seams = smooth_seams(data, sr, bpm)
+                    n_seams = 0  # real seams handled by glue_chunks crossfade at boundaries
                     qc.append({"chunk": len(qc) + 1, "tag": w_tags, "seams": n_seams, "ref": True, "retry": retried, "w_off": w_off, "w_dur": w_dur, "lyr": sec_lyr, "dur": w_dur + 2.5})
                     chunks.append(data.astype(np.float32))
             for i, (tag, text) in enumerate(() if abc_score else sections):
@@ -1206,12 +1212,13 @@ async def _run_super_job(local_id, title, style, lyrics, body):
                 else:
                     data, sr = _fit_sample_rate(data, sr, sr_ref)
                 data = trim_parasitic_tail(data, sr)
-                n_seams = smooth_seams(data, sr, bpm)
+                n_seams = 0  # real seams handled by glue_chunks crossfade at boundaries
                 qc.append({"chunk": i + 1, "tag": tag, "seams": n_seams, "ref": bool(codes), "retry": retried, "lyr": vp.get("lyrics", ""), "dur": vp.get("duration", 30.0)})
                 chunks.append(data.astype(np.float32))
             if not chunks:
                 raise RuntimeError("нет кусков")
             glued = await asyncio.to_thread(glue_chunks, chunks, sr_ref, 0.6 if abc_score else 0.4, bpm)
+            print(f"[Super] glued {len(chunks)} chunks, {len(chunks) - 1} beat-aligned crossfade seam(s) at real boundaries only")
             glued = await asyncio.to_thread(_trim_silence_gaps, glued, sr_ref)
             glued = await asyncio.to_thread(_trim_loop_tail, glued, sr_ref)
             glued = await asyncio.to_thread(_final_fade, glued, sr_ref)
@@ -1307,7 +1314,6 @@ async def _run_repaint_job(local_id, track_id, chunk_no, seed):
                 data, sr = sf.read(io.BytesIO(voc), always_2d=True)
             data = trim_parasitic_tail(data, sr)
             bpm = _parse_bpm(t.get("style", ""), abc)
-            smooth_seams(data, sr, bpm)
             sr_ref = None
             new_chunk = None
             buffers = list()
