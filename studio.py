@@ -913,6 +913,7 @@ async def _yue_tokenize(session, audio_bytes) -> str:
         form.add_field("audio", audio_bytes, filename="ref.wav", content_type="audio/wav")
         async with session.post(f"{YUE_BASE}/tokenize", data=form) as resp:
             if resp.status != 200:
+                print(f"[!!] tokenize: HTTP {resp.status} from /tokenize (no tokenizer route? check the --tokenizer flag on yue-server)")
                 return ""
             jid = (await resp.json())["id"]
         dl = _poll_deadline()
@@ -924,6 +925,9 @@ async def _yue_tokenize(session, audio_bytes) -> str:
                 if st.get("status") == "done":
                     break
                 if st.get("status") in ("failed", "cancelled"):
+                    print("[!!] tokenize job FAILED in engine - binding will be OFF (vocals float, genre drifts)")
+                    print("     Top cause: models/MERT-v2-FullSong-Q8_0.gguf missing - the tokenizer GGUF expects it beside it.")
+                    print("     Check the yue-server console for '[Tokenizer] FATAL: ... expects ... beside it', then re-run download_all.py")
                     return ""
         async with session.get(f"{YUE_BASE}/job?id={jid}&result=1") as res_resp:
             raw = await res_resp.read()
@@ -931,7 +935,13 @@ async def _yue_tokenize(session, audio_bytes) -> str:
         msg = email.message_from_bytes(b"Content-Type: " + ctype.encode("utf-8") + b"\r\n\r\n" + raw)
         for part in msg.walk():
             if part.get_content_type() == "application/json":
-                return json.loads(part.get_payload(decode=True).decode("utf-8")).get("codes", "")
+                codes = json.loads(part.get_payload(decode=True).decode("utf-8")).get("codes", "")
+                if codes:
+                    print(f"[Super] tokenize: {len([x for x in codes.split(',') if x.strip()])} codes")
+                else:
+                    print("[!!] tokenize: engine returned empty codes")
+                return codes
+        print(f"[!!] tokenize: no application/json part in engine answer (ctypes: {[p.get_content_type() for p in msg.walk()]})")
     except Exception as e:
         print(f"[Super] tokenize unavailable: {e}")
     return ""
@@ -1249,6 +1259,8 @@ async def _run_super_job(local_id, title, style, lyrics, body):
                         n_codes = len([x for x in codes.split(",") if x.strip()])
                         voc_dur = max(10.0, min(voc_dur, n_codes / 25.0 - 2.5))
                         print(f"[Super] chunk {i + 1} ({tag}): codes={n_codes} voc_dur={voc_dur:.1f}s")
+                    else:
+                        print(f"[!!] chunk {i + 1} ({tag}): binding OFF - no source codes, vocal will float (genre may drift)")
                 src_start = sec_lens[-1]
                 if inst is not None:
                     window = _binding_window(inst_dur_dbg if inst_dur_dbg > 0 else sec_dur)
