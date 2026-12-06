@@ -42,6 +42,7 @@ YUE_MODELS = [
     "models/YuE2-3B-Q8_0.gguf",
     "models/YuE2-Vae-F32.gguf",
     "models/yue2-mothersuperior-realaudio-tokenizer-v4-Q8_0.gguf",
+    "models/MERT-v2-FullSong-Q8_0.gguf",  # tokenizer GGUF expects it beside it, no MERT = every /tokenize job fails
     "models/SheetSage2-Q8_0.gguf",
 ]
 
